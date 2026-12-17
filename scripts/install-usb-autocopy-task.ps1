@@ -40,6 +40,15 @@ param(
 
     [string]$LogPath = "$env:ProgramData\UsbAutoCopy\usb-autocopy.log",
 
+    # Passed straight through to usb-autocopy.ps1 - see its comment-based help.
+    [int]$MountTimeoutSeconds = 60,
+    [int]$EjectTimeoutSeconds = 30,
+    [int]$ArrivalGraceSeconds = 120,
+
+    # Passed straight through to usb-autocopy.ps1 (mutually exclusive).
+    [switch]$CopyOnly,
+    [switch]$EjectOnly,
+
     # Event log / provider / ID of the USB arrival event. Confirm these on your own
     # machine first - see the README section "Find the USB arrival event".
     [string]$EventLog = 'System',
@@ -64,13 +73,38 @@ if (-not $ScriptPath) {
     $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
     $ScriptPath = Join-Path $scriptDir 'usb-autocopy.ps1'
 }
-$ScriptPath = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).Path
-
-if (-not (Test-Path -LiteralPath $ScriptPath)) {
+if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
     throw "Script not found: $ScriptPath"
 }
+# Resolve so the registered task points at an absolute, canonical path.
+$ScriptPath = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).Path
+
 if ($SerialNumber -and $SerialNumber -notmatch '^[A-Za-z0-9_\-]+$') {
     Write-Warning "SerialNumber '$SerialNumber' contains unusual characters; verify it matches the value shown in Task Scheduler history."
+}
+
+if ($CopyOnly -and $EjectOnly) {
+    throw "-CopyOnly and -EjectOnly are mutually exclusive."
+}
+
+# The action arguments wrap each value in single quotes; an embedded quote would end the
+# literal early and produce a task that starts but cannot parse its own arguments.
+$singleQuotedValues = @(
+    [pscustomobject]@{ Name = 'VendorProductId'; Value = $VendorProductId }
+    [pscustomobject]@{ Name = 'SerialNumber'; Value = $SerialNumber }
+    [pscustomobject]@{ Name = 'DestinationRoot'; Value = $DestinationRoot }
+    [pscustomobject]@{ Name = 'LogPath'; Value = $LogPath }
+)
+foreach ($entry in $singleQuotedValues) {
+    if ($entry.Value -and $entry.Value.Contains("'")) {
+        throw "-$($entry.Name) contains a single quote, which cannot be passed through the task action arguments. Pick a value without one."
+    }
+}
+
+# These two are interpolated into the event-query XML, so quotes and angle brackets would
+# break the subscription.
+if ($EventLog -match "['`"<>&]" -or $EventProvider -match "['`"<>&]") {
+    throw "-EventLog / -EventProvider must not contain quotes or XML special characters (got '$EventLog' / '$EventProvider')."
 }
 
 $existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
@@ -88,8 +122,13 @@ $argList = @(
     '-VendorProductId', "'$VendorProductId'"
     '-DestinationRoot', "'$DestinationRoot'"
     "-LogPath '$LogPath'"
+    '-MountTimeoutSeconds', $MountTimeoutSeconds
+    '-EjectTimeoutSeconds', $EjectTimeoutSeconds
+    '-ArrivalGraceSeconds', $ArrivalGraceSeconds
 )
 if ($SerialNumber) { $argList += @('-SerialNumber', "'$SerialNumber'") }
+if ($CopyOnly)     { $argList += '-CopyOnly' }
+if ($EjectOnly)    { $argList += '-EjectOnly' }
 $arguments = $argList -join ' '
 
 # ---- Build the event subscription -------------------------------------------
@@ -101,7 +140,7 @@ $subscription = @"
 $escapedSubscription = [System.Security.SecurityElement]::Escape($subscription)
 $escapedArguments    = [System.Security.SecurityElement]::Escape($arguments)
 $escapedUser         = [System.Security.SecurityElement]::Escape($RunAsUser)
-$escapedLogonType    = if ($RunAsUser -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$') { 'ServiceAccount' } else { 'InteractiveToken' }
+$logonType           = if ($RunAsUser -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$') { 'ServiceAccount' } else { 'InteractiveToken' }
 $escapedDescription  = [System.Security.SecurityElement]::Escape(
     "Runs $ScriptPath when $EventProvider event $EventId appears in the $EventLog log. Copies files from the matching USB drive and ejects it."
 )
@@ -124,7 +163,7 @@ $taskXml = @"
   <Principals>
     <Principal id="Author">
       <UserId>$escapedUser</UserId>
-      <LogonType>$escapedLogonType</LogonType>
+      <LogonType>$logonType</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
     </Principal>
   </Principals>
@@ -171,7 +210,7 @@ $null = Register-ScheduledTask -TaskName $TaskName -Xml $taskXml -Force:$Force
 Write-Host "Registered scheduled task '$TaskName'." -ForegroundColor Green
 Write-Host "  Trigger : $EventLog / $EventProvider / Event ID $EventId (+5s delay)"
 Write-Host "  Action  : powershell.exe $arguments"
-Write-Host "  Runs as : $RunAsUser ($escapedLogonType, HighestAvailable)"
+Write-Host "  Runs as : $RunAsUser ($logonType, HighestAvailable)"
 Write-Host ""
 Write-Host "Task definition (also visible via: schtasks /query /tn $TaskName /xml):"
 Write-Host $taskXml

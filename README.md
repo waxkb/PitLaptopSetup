@@ -11,7 +11,7 @@ It uses Windows' own plumbing — no third-party software, no service, no tray i
 | **`scripts/usb-autocopy.ps1`** | Decides whether the drive is *yours* (USB VID/PID + serial), waits for the volume to be mounted, copies files, flushes and ejects. |
 | **`scripts/install-usb-autocopy-task.ps1`** | Optional helper that registers the scheduled task for you (otherwise do it once in the Task Scheduler GUI, see below). |
 
-> **Why the script has to check the drive:** Windows cannot filter the hotplug event by which device was plugged in, and the event fires for keyboards, mice, hubs, everything. So the task runs on *every* USB arrival and the script exits almost immediately (exit code 0, a couple of lines in the log) unless the attached disk matches your configured VID/PID/serial.
+> **Why the script has to check the drive:** Windows cannot filter the hotplug event by which device was plugged in, and the event fires for keyboards, mice, hubs, everything. So the task runs on *every* USB arrival and the script exits almost immediately (exit code 0, a couple of lines in the log) unless the attached disk matches your configured VID/PID/serial — and, even then, only if PnP reports that the disk *just* arrived (within `-ArrivalGraceSeconds`, 120 s by default). Without that second check, plugging in a mouse while your stick sits in the laptop would copy and eject the stick.
 
 ---
 
@@ -171,7 +171,7 @@ cd C:\PitLaptopSetup
     -LogPath         'C:\ProgramData\UsbAutoCopy\usb-autocopy.log'
 ```
 
-It prints the full task XML it registered; re-run with `-Force` to replace an existing `UsbAutoCopy` task. Optional switches: `-TaskName`, `-EventLog`, `-EventProvider`, `-EventId`, `-RunAsUser` (use `SYSTEM` only if the machine must work with nobody logged in — see Troubleshooting), `-ScriptPath`. Add `-DryRun` to print the generated task XML and exit without registering anything (no admin needed — handy for checking the XML first).
+It prints the full task XML it registered; re-run with `-Force` to replace an existing `UsbAutoCopy` task. Optional switches: `-TaskName`, `-EventLog`, `-EventProvider`, `-EventId`, `-RunAsUser` (use `SYSTEM` only if the machine must work with nobody logged in — see Troubleshooting), `-ScriptPath`, and the worker's own knobs passed straight through: `-MountTimeoutSeconds`, `-EjectTimeoutSeconds`, `-ArrivalGraceSeconds`, `-CopyOnly`, `-EjectOnly`. Add `-DryRun` to print the generated task XML and exit without registering anything (no admin needed — handy for checking the XML first).
 
 ### Option B — Task Scheduler GUI, click by click
 
@@ -358,18 +358,20 @@ You can also see the same arrival event in the **System** log that the trigger l
 **Task runs, but the script says "No matching USB volume became ready".**
 - The drive letter hadn't been assigned yet: raise the event trigger delay (5 s → 10 s) or `-MountTimeoutSeconds` (default 60).
 - VID/PID or serial mismatch: compare the log's `Args:` line with Step 1 output. Serial comparison ignores spaces and case but nothing else. Some cheap bridges report an empty serial — in that case omit `-SerialNumber`.
+- The log says `Ignoring disk #N: it arrived ... outside the 120 s arrival window`. The drive was already attached before the event that started the task — this is the guard that stops unrelated hotplugs from ejecting a stick that is already in. Replug the drive, or raise `-ArrivalGraceSeconds` (0 disables the check). `Could not determine when disk #N arrived` means `DEVPKEY_Device_LastArrivalDate` isn't available on this Windows build; the script then falls back to the old behaviour.
 - The volume is mounted as RAW/unformatted, or only has unallocated space: the script logs `no usable filesystem` and refuses to touch it (by design).
 
 **The drive matched but nothing was copied.**
 - You are still on the placeholder filter (`.csv`, `.xlsx`, `.txt`). Edit `Select-FilesToCopy`.
 - Files were already in the destination with the same size and timestamp → logged as `Skip (identical)`.
-- Check the log for `Failed to copy ...` lines; permissions on `-DestinationRoot` are the usual culprit.
+- Check the log for `Failed to copy ...` lines; permissions on `-DestinationRoot` are the usual culprit. **A failed copy is not silent:** the script then logs `Not ejecting E: because at least one file failed to copy`, leaves the drive mounted so you can retry, and exits `1`. Task Scheduler's `LastTaskResult` shows the failure too.
 - `-EjectOnly` was passed by mistake, or the drive is the system drive (logged and skipped on purpose).
 
 **Eject fails / the drive stays mounted.**
 - The log says `Shell eject threw` or `still mounted after ... s; trying mountvol /p`, then `Could not eject`.
 - Something has a handle open on the drive: close Explorer windows showing it, antivirus scans, or `Sync`-style utilities. `Resource Monitor` → **CPU** → **Associated Handles** (search for the letter) finds it; Sysinternals `handle.exe E:\` also works.
 - "Safe Removal" for USB hard disks often lacks the Shell *Eject* verb; the `mountvol /p` fallback handles that but **requires elevation** — hence "Run with highest privileges".
+- On a non-English Windows the verb name is localized ("Auswerfen", "Éjecter", "弹出", ...). The script knows the common ones and falls back to a substring match; when it still finds nothing it logs every verb name it saw (`verbs seen: ...`) so you can add yours to `Get-EjectVerb`.
 - Running the task as `SYSTEM` or "whether user is logged on or not" removes the interactive desktop that the Shell verb needs; use the mountvol fallback or stay with the logged-on user.
 - Removing power to the device physically (a USB hub with per-port power switching) is out of scope for Windows APIs.
 
@@ -398,14 +400,15 @@ You can also see the same arrival event in the **System** log that the trigger l
 |---|---|---|---|
 | `-VendorProductId` | yes | — | USB `VID_xxxx&PID_xxxx` fragment matched against the disk's `PNPDeviceID`. |
 | `-SerialNumber` | no | `''` | Matched against disk serial (spaces/case ignored). Omit to match any drive of that model. |
-| `-DestinationRoot` | yes | — | Destination folder; relative paths from the drive are preserved underneath. |
+| `-DestinationRoot` | no | `C:\UsbCopy` | Destination folder; relative paths from the drive are preserved underneath. Created on first match, not on every hotplug. |
 | `-LogPath` | no | `%ProgramData%\UsbAutoCopy\usb-autocopy.log` | Timestamped log. |
 | `-MountTimeoutSeconds` | no | `60` | How long to wait for a matching volume to be mounted and ready. |
 | `-EjectTimeoutSeconds` | no | `30` | How long to wait for the drive to disappear after the eject request. |
+| `-ArrivalGraceSeconds` | no | `120` | Ignore a matching disk that PnP says arrived longer ago than this, so unrelated hotplugs cannot eject a drive that was already attached. `0` disables the check. |
 | `-CopyOnly` | no | off | Copy and leave the drive mounted. |
 | `-EjectOnly` | no | off | Skip the copy and just eject. |
 
-Exit codes: `0` success or "not my drive"; `1` copy/eject/unhandled failure.
+Exit codes: `0` success or "not my drive"; `1` copy/eject/unhandled failure. If any file fails to copy the drive is **not** ejected and the exit code is `1`. `-CopyOnly` and `-EjectOnly` together are rejected.
 
 ### Trigger reference
 
@@ -446,7 +449,10 @@ Get-Content 'C:\ProgramData\UsbAutoCopy\usb-autocopy.log' -Wait -Tail 20
 ## Notes and limitations
 
 - The script refuses to operate on the drive Windows booted from, whatever its hardware ID.
+- Only disks that PnP reports as having arrived within `-ArrivalGraceSeconds` are acted on. That check needs `Get-PnpDeviceProperty` and `DEVPKEY_Device_LastArrivalDate`; if either is missing the script logs a warning and behaves as if the check were off.
+- `Get-ChildItem -Recurse` in PowerShell 5.1 walks junctions/symlinks, so the placeholder filter skips every reparse point. Keep that guard if you rewrite `Select-FilesToCopy` — a crafted drive can otherwise point the walk at `C:\`.
 - The placeholder filter is deliberately simple and logs a warning each run until you replace it.
 - The copy is a plain `Copy-Item` per file with no retry; a partially copied file is simply overwritten on the next insertion (same size/timestamp check) — if you need atomicity, copy to `*.partial` and rename in `Select-FilesToCopy`/`Copy-SelectedFiles`.
+- The "already copied" check compares size and a ±3 s timestamp window (FAT32 stores 2 s resolution, exFAT rounds), so a byte-identical file is skipped even though its ticks differ.
 - The task runs as whichever account registered it; the destination folder and log path must be writable by that account.
 - All device matching is by VID/PID/serial only — no mounting by label, no volume GUIDs, no encryption or BitLocker handling.

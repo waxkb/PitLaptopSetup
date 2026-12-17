@@ -12,10 +12,14 @@
 
     Flow:
       1. Wait up to -MountTimeoutSeconds for a matching USB disk with a ready volume.
+         Disks that PnP says were already attached before this event are ignored
+         (see -ArrivalGraceSeconds): the task fires for every USB arrival, and plugging
+         in a mouse must not copy and eject a stick that is already in the laptop.
       2. Copy files chosen by Select-FilesToCopy (PLACEHOLDER - edit this function).
       3. Flush and eject the drive (Shell "Eject" verb, with mountvol /p fallback).
 
-    Exit codes: 0 = success or "not our drive", 1 = failure.
+    Exit codes: 0 = success or "not our drive", 1 = failure. A file that fails to copy
+    leaves the drive mounted (no eject) and makes the script exit 1.
 
 .EXAMPLE
     .\usb-autocopy.ps1 -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'
@@ -39,7 +43,8 @@ param(
     [string]$SerialNumber = '',
 
     # Where the copied files land. Relative paths from the USB drive are preserved.
-    [Parameter(Mandatory)]
+    # Deliberately not Mandatory: PowerShell prompts for a Mandatory parameter even when
+    # it has a default value, which would hang the task (and break the examples below).
     [string]$DestinationRoot = 'C:\UsbCopy',
 
     # Path to the log file. Created if missing.
@@ -50,6 +55,12 @@ param(
 
     # How long to wait for the drive to actually disappear after asking for an eject.
     [int]$EjectTimeoutSeconds = 30,
+
+    # The scheduled task fires on EVERY USB arrival (mouse, keyboard, hub), so a matching
+    # drive that has been attached for hours must not be touched - otherwise plugging in a
+    # mouse would copy and eject the stick that is already sitting there. Only disks PnP
+    # reports as having arrived within this many seconds are considered. 0 disables the check.
+    [int]$ArrivalGraceSeconds = 120,
 
     # Do not eject after copying.
     [switch]$CopyOnly,
@@ -82,6 +93,22 @@ function Write-Log {
     catch {
         Write-Warning "Could not write to log '$LogPath': $($_.Exception.Message)"
     }
+}
+
+# The volume poll repeats the same checks every 1.5 s. Remember what has already been
+# written so a matched drive that never becomes ready does not flood the log.
+$script:reportedOnce = @{}
+
+function Write-LogOnce {
+    param(
+        [string]$Key,
+        [string]$Message,
+        [ValidateSet('INFO', 'WARN', 'ERROR')]
+        [string]$Level = 'INFO'
+    )
+    if ($script:reportedOnce.ContainsKey($Key)) { return }
+    $script:reportedOnce[$Key] = $true
+    Write-Log -Message $Message -Level $Level
 }
 
 function Normalize-Serial {
@@ -120,9 +147,15 @@ function Test-DiskMatches {
         $want = Normalize-Serial $Serial
         $have = Normalize-Serial $Disk.SerialNumber
         # Serial is also embedded in the instance ID for USBSTOR devices; check that
-        # too because Win32_DiskDrive.SerialNumber is empty for some bridges.
-        if ($have -ne $want -and $Disk.PnpDeviceId -notmatch ('\\' + [regex]::Escape($Serial) + '($|\\|\s)')) {
-            return $false
+        # too because Win32_DiskDrive.SerialNumber is empty for some bridges. Compare
+        # against the normalized form (spaces stripped, upper-cased) here as well - WMI
+        # pads serials with spaces, and a raw-space serial would never match the
+        # instance ID. A trailing '&0'-style instance suffix is tolerated.
+        if ($have -ne $want) {
+            $pnpNormalized = ($Disk.PnpDeviceId -replace '\s', '').ToUpperInvariant()
+            if ($pnpNormalized -notmatch ('\\' + [regex]::Escape($want) + '($|\\|&)')) {
+                return $false
+            }
         }
     }
     return $true
@@ -157,6 +190,31 @@ function Get-DriveLetterForDisk {
     return $null
 }
 
+function Get-DiskArrivalTime {
+    <#
+        Best effort: asks PnP when this disk instance last arrived. Returns $null when
+        neither the property nor the cmdlet is available (older Windows builds), in
+        which case the caller proceeds without the arrival-time check.
+    #>
+    param([pscustomobject]$Disk)
+
+    if (-not (Get-Command -Name Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return $null }
+    try {
+        $property = Get-PnpDeviceProperty -InstanceId $Disk.PnpDeviceId `
+            -KeyName 'DEVPKEY_Device_LastArrivalDate' -ErrorAction Stop
+        if ($null -eq $property -or $null -eq $property.Data) { return $null }
+        $data = $property.Data
+        if ($data -is [datetime]) { return $data }
+        if ($data -is [uint64] -or $data -is [int64]) {
+            return [datetime]::FromFileTimeUtc([int64]$data).ToLocalTime()
+        }
+    }
+    catch {
+        # No such property, or the device vanished mid-query: treat as unknown.
+    }
+    return $null
+}
+
 function Get-ReadyUsbVolume {
     <#
         Polls until a matching disk has a mounted, readable filesystem, or the
@@ -165,7 +223,8 @@ function Get-ReadyUsbVolume {
     param(
         [string]$VidPid,
         [string]$Serial,
-        [int]$TimeoutSeconds
+        [int]$TimeoutSeconds,
+        [int]$GraceSeconds = 0
     )
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -176,21 +235,41 @@ function Get-ReadyUsbVolume {
             Test-DiskMatches -Disk $_ -VidPid $VidPid -Serial $Serial
         })
 
+        $plausible = $false
+
         foreach ($disk in $disks) {
-            Write-Log "Matched USB disk #$($disk.DiskIndex): $($disk.Model) [$($disk.PnpDeviceId)]"
+            Write-LogOnce -Key "match:$($disk.DiskIndex)" `
+                -Message ("Matched USB disk #{0}: {1} [{2}]" -f $disk.DiskIndex, $disk.Model, $disk.PnpDeviceId)
+
+            if ($GraceSeconds -gt 0) {
+                $arrival = Get-DiskArrivalTime -Disk $disk
+                if ($null -eq $arrival) {
+                    Write-LogOnce -Key "arrival-unknown:$($disk.DiskIndex)" -Level 'WARN' `
+                        -Message "Could not determine when disk #$($disk.DiskIndex) arrived; continuing without the arrival-time check."
+                }
+                elseif ($arrival -lt (Get-Date).AddSeconds(-$GraceSeconds)) {
+                    Write-LogOnce -Key "stale:$($disk.DiskIndex)" -Level 'WARN' `
+                        -Message ("Ignoring disk #{0}: it arrived {1:yyyy-MM-dd HH:mm:ss}, which is outside the {2} s arrival window." -f $disk.DiskIndex, $arrival, $GraceSeconds)
+                    continue
+                }
+            }
+
+            $plausible = $true
+
             $letter = Get-DriveLetterForDisk -DiskIndex $disk.DiskIndex
             if (-not $letter) { continue }
 
             # Never touch the drive Windows booted from, whatever the device says.
             if ($letter -ieq $systemDrive) {
-                Write-Log "Skipping drive $letter`: - it is the system drive." 'WARN'
+                Write-LogOnce -Key "system:$letter" -Level 'WARN' -Message "Skipping drive $letter`: - it is the system drive."
                 continue
             }
 
             $volume = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
             if (-not $volume) { continue }
             if (-not $volume.FileSystem -or $volume.FileSystem -eq 'RAW') {
-                Write-Log "Drive $letter`: is mounted but has no usable filesystem (FileSystem='$($volume.FileSystem)')." 'WARN'
+                Write-LogOnce -Key "raw:$letter" -Level 'WARN' `
+                    -Message "Drive $letter`: is mounted but has no usable filesystem (FileSystem='$($volume.FileSystem)')."
                 continue
             }
 
@@ -199,6 +278,13 @@ function Get-ReadyUsbVolume {
                 DriveLetter = $letter
                 Volume      = $volume
             }
+        }
+
+        # Matching disks exist but every one of them was already attached before this
+        # event: waiting will not change anything, so give up instead of polling on.
+        if ($disks.Count -gt 0 -and -not $plausible) {
+            Write-Log "Ignoring this event: no matching disk arrived within the last $GraceSeconds s."
+            return $null
         }
 
         Start-Sleep -Milliseconds 1500
@@ -238,7 +324,12 @@ function Select-FilesToCopy {
     Write-Log "Using placeholder file selection in Select-FilesToCopy." 'WARN'
 
     Get-ChildItem -LiteralPath $SourceRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Extension -in '.csv', '.xlsx', '.txt' } |
+        Where-Object {
+            # PowerShell 5.1 -Recurse walks junctions/symlinks, so a crafted drive can
+            # point back at C:\ or at itself. Skip every reparse point.
+            -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
+            $_.Extension -in '.csv', '.xlsx', '.txt'
+        } |
         Select-Object FullName, Length, LastWriteTimeUtc
 }
 # =============================================================================
@@ -252,11 +343,21 @@ function Copy-SelectedFiles {
 
     $copied = 0
     $skipped = 0
+    $failed = 0
     $bytes = [int64]0
 
     foreach ($file in $Files) {
         try {
-            $relative = $file.FullName.Substring($SourceRoot.Length).TrimStart('\', '/')
+            $sourcePath = [string]$file.FullName
+
+            # Guard against a custom Select-FilesToCopy handing back a relative path, a
+            # directory, or something on another drive - the relative-path math below
+            # would otherwise silently produce nonsense.
+            if (-not $sourcePath.StartsWith($SourceRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw "path '$sourcePath' is not under the source root '$SourceRoot'"
+            }
+
+            $relative = $sourcePath.Substring($SourceRoot.Length).TrimStart('\', '/')
             $destPath = Join-Path $DestinationRoot $relative
             $destDir = Split-Path -Parent $destPath
 
@@ -264,30 +365,39 @@ function Copy-SelectedFiles {
                 New-Item -ItemType Directory -Path $destDir -Force | Out-Null
             }
 
-            # Skip files that are already there with the same size and timestamp.
-            $sourceItem = Get-Item -LiteralPath $file.FullName -ErrorAction Stop
+            # Skip files that are already there with the same size and timestamp. The
+            # time comparison is a window rather than an exact match: FAT32 stores 2 s
+            # resolution and exFAT rounds, so a byte-identical copy rarely ends up with
+            # the exact same ticks and would be re-copied on every insertion.
+            $sourceItem = Get-Item -LiteralPath $sourcePath -ErrorAction Stop
             if (Test-Path -LiteralPath $destPath) {
                 $destItem = Get-Item -LiteralPath $destPath
-                if ($destItem.Length -eq $sourceItem.Length -and
-                    $destItem.LastWriteTimeUtc -eq $sourceItem.LastWriteTimeUtc) {
+                $drift = [math]::Abs(($destItem.LastWriteTimeUtc - $sourceItem.LastWriteTimeUtc).TotalSeconds)
+                if ($destItem.Length -eq $sourceItem.Length -and $drift -lt 3) {
                     Write-Log "Skip (identical): $relative"
                     $skipped++
                     continue
                 }
             }
 
-            Copy-Item -LiteralPath $file.FullName -Destination $destPath -Force -ErrorAction Stop
+            Copy-Item -LiteralPath $sourcePath -Destination $destPath -Force -ErrorAction Stop
             $copied++
             $bytes += $sourceItem.Length
             Write-Log "Copied: $relative ($($sourceItem.Length) bytes)"
         }
         catch {
+            $failed++
             Write-Log "Failed to copy '$($file.FullName)': $($_.Exception.Message)" 'ERROR'
         }
     }
 
-    Write-Log "Copy summary: $copied copied, $skipped skipped, $bytes bytes."
-    return $copied
+    Write-Log "Copy summary: $copied copied, $skipped skipped, $failed failed, $bytes bytes."
+    return [pscustomobject]@{
+        Copied  = $copied
+        Skipped = $skipped
+        Failed  = $failed
+        Bytes   = $bytes
+    }
 }
 
 function Clear-VolumeWriteCache {
@@ -307,6 +417,33 @@ function Clear-VolumeWriteCache {
 function Test-DrivePresent {
     param([string]$DriveLetter)
     return [bool](Get-PSDrive -Name $DriveLetter -ErrorAction SilentlyContinue)
+}
+
+function Get-EjectVerb {
+    <#
+        The Shell names the drive verb in the system language ("Eject" on English
+        Windows, "Auswerfen" on German, "弹出" on Chinese, ...), so a literal match on
+        'Eject' silently finds nothing on non-English installs and drops through to
+        mountvol. Try the known names first, then fall back to a substring match.
+    #>
+    param($Item)
+
+    $knownNames = @(
+        'Eject', 'Auswerfen', 'Éjecter', 'Expulsar', 'Espelli', 'Uitwerpen',
+        'Wysuń', 'Извлечь', '取り出す', '꺼내기', '弹出', '退出'
+    )
+
+    $verbs = @($Item.Verbs() | ForEach-Object {
+        [pscustomobject]@{ Name = ($_.Name -replace '&', '').Trim(); Verb = $_ }
+    })
+
+    $hit = $verbs | Where-Object { $knownNames -contains $_.Name } | Select-Object -First 1
+    if ($hit) { return $hit.Verb }
+
+    $hit = $verbs | Where-Object { $_.Name -match 'eject' } | Select-Object -First 1
+    if ($hit) { return $hit.Verb }
+
+    return $null
 }
 
 function Dismount-UsbDrive {
@@ -330,13 +467,16 @@ function Dismount-UsbDrive {
         $namespace = $shell.Namespace(17)   # 17 = ssfDRIVES ("This PC")
         $item = $namespace.ParseName($drive)
         if ($item) {
-            $ejectVerb = $item.Verbs() | Where-Object { $_.Name -replace '&', '' -match '^Eject' } | Select-Object -First 1
+            $ejectVerb = Get-EjectVerb -Item $item
             if ($ejectVerb) {
                 $ejectVerb.DoIt()
                 Write-Log "Sent Shell 'Eject' verb to $drive."
             }
             else {
-                Write-Log "No 'Eject' verb available for $drive; will try mountvol." 'WARN'
+                # Log the actual verb names: that is what a localized Windows needs to
+                # be added to $knownNames in Get-EjectVerb.
+                $verbNames = (@($item.Verbs() | ForEach-Object { ($_.Name -replace '&', '').Trim() }) -join ', ')
+                Write-Log "No 'Eject' verb available for $drive (verbs seen: $verbNames); will try mountvol." 'WARN'
             }
         }
         else {
@@ -379,18 +519,19 @@ function Dismount-UsbDrive {
 # -----------------------------------------------------------------------------
 # Main
 # -----------------------------------------------------------------------------
+if ($CopyOnly -and $EjectOnly) {
+    Write-Log "-CopyOnly and -EjectOnly are mutually exclusive; refusing to run." 'ERROR'
+    exit 1
+}
+
 $exitCode = 0
 
 try {
     Write-Log "=== usb-autocopy start (PID $PID) ==="
-    Write-Log "Args: VID/PID='$VendorProductId' Serial='$SerialNumber' Dest='$DestinationRoot' CopyOnly=$CopyOnly EjectOnly=$EjectOnly"
+    Write-Log "Args: VID/PID='$VendorProductId' Serial='$SerialNumber' Dest='$DestinationRoot' CopyOnly=$CopyOnly EjectOnly=$EjectOnly ArrivalGraceSeconds=$ArrivalGraceSeconds"
 
-    if (-not (Test-Path -LiteralPath $DestinationRoot)) {
-        New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
-        Write-Log "Created destination root '$DestinationRoot'."
-    }
-
-    $usb = Get-ReadyUsbVolume -VidPid $VendorProductId -Serial $SerialNumber -TimeoutSeconds $MountTimeoutSeconds
+    $usb = Get-ReadyUsbVolume -VidPid $VendorProductId -Serial $SerialNumber `
+        -TimeoutSeconds $MountTimeoutSeconds -GraceSeconds $ArrivalGraceSeconds
     if (-not $usb) {
         # This is the normal path for every USB insertion that is not our drive.
         Write-Log "No matching USB volume became ready within $MountTimeoutSeconds s. Nothing to do."
@@ -401,12 +542,25 @@ try {
     $sourceRoot = "$driveLetter`:\"
     Write-Log "Target volume: $driveLetter`: ($($usb.Volume.FileSystemLabel)) Size=$($usb.Volume.Size) FileSystem=$($usb.Volume.FileSystem)"
 
+    $copyFailed = $false
+
     if (-not $EjectOnly) {
+        # Only create the destination once we know there is a drive to copy from: this
+        # script runs on every USB arrival, including the ones that are none of our business.
+        if (-not (Test-Path -LiteralPath $DestinationRoot)) {
+            New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
+            Write-Log "Created destination root '$DestinationRoot'."
+        }
+
         $files = @(Select-FilesToCopy -SourceRoot $sourceRoot)
         Write-Log "Selection returned $($files.Count) file(s)."
 
         if ($files.Count -gt 0) {
-            [void](Copy-SelectedFiles -SourceRoot $sourceRoot -DestinationRoot $DestinationRoot -Files $files)
+            $copy = Copy-SelectedFiles -SourceRoot $sourceRoot -DestinationRoot $DestinationRoot -Files $files
+            if ($copy.Failed -gt 0) {
+                $copyFailed = $true
+                Write-Log "$($copy.Failed) file(s) failed to copy." 'ERROR'
+            }
         }
         else {
             Write-Log "No files selected; nothing to copy."
@@ -414,13 +568,17 @@ try {
         Clear-VolumeWriteCache -DriveLetter $driveLetter
     }
 
-    if (-not $CopyOnly) {
-        if (-not (Dismount-UsbDrive -DriveLetter $driveLetter -TimeoutSeconds $EjectTimeoutSeconds)) {
-            $exitCode = 1
-        }
-    }
-    else {
+    if ($CopyOnly) {
         Write-Log "-CopyOnly set; leaving $driveLetter`: mounted."
+    }
+    elseif ($copyFailed) {
+        # Never eject after a partial copy: the user would assume the data is safely off
+        # the drive. Leave it mounted so the failure can be inspected and retried.
+        Write-Log "Not ejecting $driveLetter`: because at least one file failed to copy." 'ERROR'
+        $exitCode = 1
+    }
+    elseif (-not (Dismount-UsbDrive -DriveLetter $driveLetter -TimeoutSeconds $EjectTimeoutSeconds)) {
+        $exitCode = 1
     }
 }
 catch {
