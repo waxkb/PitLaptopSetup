@@ -1,6 +1,51 @@
-# USB Auto-Copy and Auto-Eject
+# Pit Laptop Setup
 
-Watches for **one specific USB drive** being plugged in, copies the files you care about off it, and then ejects it safely.
+Setup for the pit laptops. Two things, both sharing the folder `C:\RobotLogs`:
+
+| Part | What it does | Where the setup lives |
+|---|---|---|
+| **1. Robot log pull** | Automatically pulls recent roboRIO `.wpilog` / `.hoot` logs over SSH into `C:\RobotLogs` whenever the laptop is tethered to the robot over Ethernet (wired-only — never over the robot's radio). | [docs/RobotLogPull.md](docs/RobotLogPull.md) |
+| **2. USB log sharing** | Syncs `C:\RobotLogs` with a USB stick on insert (both directions) and ejects it, to move logs between laptops. | This README |
+
+Every laptop runs both: logs pulled over SSH land in `C:\RobotLogs`, and the next stick
+insertion carries them to another laptop.
+
+---
+
+## Part 1 — Automatic robot log pull
+
+The robot pull setup lives in [`docs/RobotLogPull.md`](docs/RobotLogPull.md). Short version:
+
+```powershell
+# One-time: prove non-interactive SSH to the robot works while tethered
+ssh lvuser@10.3.60.2 true
+
+# Register the scheduled task (elevated) - pulls when tethered, skips otherwise
+cd C:\PitLaptopSetup
+.\scripts\install-pull-robot-logs-task.ps1
+
+# Try it by hand
+python scripts\pull_robot_logs.py --dry-run
+```
+
+Files:
+
+```
+scripts/
+  pull_robot_logs.py              # the worker: reachability guard -> tether guard -> SSH -> fetch
+  pull-robot-logs.ps1             # Task Scheduler wrapper (finds Python)
+  install-pull-robot-logs-task.ps1# registers the PullRobotLogs task
+scripts/tests/
+  test_pull_robot_logs.py         # unit tests for the guards and fetch hand-off
+```
+
+---
+
+## Part 2 — USB log sharing
+
+Shares log files (AdvantageKit `.wpilog` and Phoenix `.hoot`) between laptops with **one specific USB stick**.
+
+Plug the stick into a laptop and its logs are copied onto the stick; plug it into the next laptop and those logs appear in that laptop's log folder. Then the stick is ejected safely so it can be pulled out right away.
 
 It uses Windows' own plumbing — no third-party software, no service, no tray icon:
 
@@ -8,10 +53,10 @@ It uses Windows' own plumbing — no third-party software, no service, no tray i
 |---|---|
 | **Event Viewer** (System log, `Microsoft-Windows-UserPnp`, Event ID `20001`) | Windows logs a "device install requested" event every time a USB device is attached. That event is the signal. |
 | **Task Scheduler** ("On an event" trigger) | Turns that log entry into running a script. |
-| **`scripts/usb-autocopy.ps1`** | Decides whether the drive is *yours* (USB VID/PID + serial), waits for the volume to be mounted, copies files, flushes and ejects. |
-| **`scripts/install-usb-autocopy-task.ps1`** | Optional helper that registers the scheduled task for you (otherwise do it once in the Task Scheduler GUI, see below). |
+| **`scripts/usb-log-sync.ps1`** | Decides whether the stick is *yours* (USB VID/PID + serial), waits for the volume to be mounted, syncs the logs both ways, flushes and ejects. |
+| **`scripts/install-usb-log-sync-task.ps1`** | Optional helper that registers the scheduled task for you (otherwise do it once in the Task Scheduler GUI, see below). |
 
-> **Why the script has to check the drive:** Windows cannot filter the hotplug event by which device was plugged in, and the event fires for keyboards, mice, hubs, everything. So the task runs on *every* USB arrival and the script exits almost immediately (exit code 0, a couple of lines in the log) unless the attached disk matches your configured VID/PID/serial — and, even then, only if PnP reports that the disk *just* arrived (within `-ArrivalGraceSeconds`, 120 s by default). Without that second check, plugging in a mouse while your stick sits in the laptop would copy and eject the stick.
+> **Why the script has to check the drive:** Windows cannot filter the hotplug event by which device was plugged in, and the event fires for keyboards, mice, hubs, everything. So the task runs on *every* USB arrival and the script exits almost immediately (exit code 0, a couple of lines in the log) unless the attached disk matches your configured VID/PID/serial — and, even then, only if PnP reports that the disk *just* arrived (within `-ArrivalGraceSeconds`, 120 s by default). Without that second check, plugging in a mouse while your stick sits in the laptop would sync and eject the stick.
 
 ---
 
@@ -20,9 +65,33 @@ It uses Windows' own plumbing — no third-party software, no service, no tray i
 ```
 README.md
 scripts/
-  usb-autocopy.ps1              # the worker: match drive -> copy -> eject
-  install-usb-autocopy-task.ps1 # registers the scheduled task (optional, one-shot)
+  usb-log-sync.ps1              # the worker: match stick -> sync logs both ways -> eject
+  install-usb-log-sync-task.ps1 # registers the UsbLogSync task (optional, one-shot)
+  pull_robot_logs.py            # robot log pull worker (see docs/RobotLogPull.md)
+  pull-robot-logs.ps1           # robot log pull Task Scheduler wrapper
+  install-pull-robot-logs-task.ps1 # registers the PullRobotLogs task
+  tests/
+    test_pull_robot_logs.py     # unit tests for pull_robot_logs.py
+docs/
+  RobotLogPull.md               # setup for automatic robot log pull
 ```
+
+---
+
+## How the sync works
+
+The stick carries a single exchange folder (`-StickFolder`, default `RobotLogs` at the root of the stick). The laptop side is a local log folder (`-LocalLogRoot`, default `C:\RobotLogs`) — point it at the `logs` folder of whatever project produced the logs.
+
+For every `.wpilog` / `.hoot` file found on either side, matched by relative path:
+
+| Situation | Result |
+|---|---|
+| Only on the stick | Copied to the laptop — logged as `Pulled: ...` |
+| Only on the laptop | Copied to the stick — logged as `Pushed: ...` |
+| On both, same size and timestamp (±3 s) | Skipped — logged as `Skip (identical): ...` |
+| On both, different | The newer `LastWriteTimeUtc` wins (copied over the older copy) |
+
+The stick can be used in any order: laptop A pushes its logs and picks up whatever was already there; laptop B does the same; both end up with the union of the logs. Relative paths are preserved, existing files are never deleted, and every file that is opened is closed before the eject.
 
 ---
 
@@ -30,18 +99,18 @@ scripts/
 
 - Windows 10 or 11, PowerShell 5.1 (built in).
 - Administrator rights once, to register the scheduled task (and to test-run it elevated if you want).
-- A destination folder for the copied files (default `C:\UsbCopy`, created on demand).
+- A destination folder for the shared logs (default `C:\RobotLogs`, created on demand).
 - Write access for the account the task runs as.
 
-Nothing in `scripts/` needs to be in a special location. This README assumes the repo lives at `C:\PitLaptopSetup`, so the worker script is `C:\PitLaptopSetup\scripts\usb-autocopy.ps1`.
+Nothing in `scripts/` needs to be in a special location. This README assumes the repo lives at `C:\PitLaptopSetup`, so the worker script is `C:\PitLaptopSetup\scripts\usb-log-sync.ps1`.
 
 ---
 
-## Step 1 — Find your USB drive's hardware ID
+## Step 1 — Find your USB stick's hardware ID
 
-The script identifies the drive by its **USB vendor/product ID** (`VID_xxxx&PID_xxxx`) and, ideally, its **serial number**. Two identical flash drives share a VID/PID, so the serial is what tells them apart.
+The script identifies the stick by its **USB vendor/product ID** (`VID_xxxx&PID_xxxx`) and, ideally, its **serial number**. Two identical flash drives share a VID/PID, so the serial is what tells them apart.
 
-Plug the drive in, then in PowerShell:
+Plug the stick in, then in PowerShell:
 
 ```powershell
 Get-CimInstance Win32_DiskDrive -Filter "InterfaceType = 'USB'" |
@@ -56,25 +125,34 @@ Index Model                    PNPDeviceID                                      
     2 SanDisk Ultra USB Device  USBSTOR\DISK&VEN_SANDISK&PROD_ULTRA&REV_1.00\4C530001234567890 4C530001234567890
 ```
 
-- **VID/PID** — from the model/PNPDeviceID. Here it is `VID_0781&PID_5583`, which you can also read straight from Device Manager: right-click the disk under *Disk drives* → *Properties* → *Details* → *Hardware Ids*.
+- **Vendor/product ID** — either form works:
+  - `VID_0781&PID_5583` — the **parent USB device**'s hardware ID (what Device Manager shows under the disk's *Properties* → *Details* → *Hardware Ids*; the script matches the parent node of the disk). To read it from PowerShell:
+
+    ```powershell
+    Get-PnpDeviceProperty -InstanceId 'USBSTOR\DISK&VEN_SANDISK&PROD_ULTRA&REV_1.00\4C530001234567890' `
+        -KeyName 'DEVPKEY_Device_Parent' | Select-Object -ExpandProperty Data
+    # -> USB\VID_0781&PID_5583\4C530001234567890
+    ```
+
+  - `VEN_SANDISK&PROD_ULTRA` — the fragment shown right in the `PNPDeviceID` column above.
 - **Serial** — the `SerialNumber` column (or the part after the last `\` of `PNPDeviceID`). Spaces are ignored by the script.
 
 You will pass these as `-VendorProductId` and `-SerialNumber`.
 
-> Leave `-SerialNumber` out and **any** drive of that model will be copied and ejected. Fine for a dedicated "data stick", risky otherwise.
+> Leave `-SerialNumber` out and **any** drive of that model will be used as the exchange stick. Fine for a dedicated "data stick", risky otherwise.
 
 ---
 
 ## Step 2 — Find the USB arrival event in Event Viewer
 
-Open **Event Viewer** → **Windows Logs** → **System**, and look at what gets logged when you plug the drive in. The usual event is:
+Open **Event Viewer** → **Windows Logs** → **System**, and look at what gets logged when you plug the stick in. The usual event is:
 
 - **Log:** System
 - **Provider (Source):** `Microsoft-Windows-UserPnp` (shown as *UserPnp* in the Source column)
 - **Event ID:** `20001`
 - **Message:** "Device install requested" — with the device instance ID (`USB\VID_0781&PID_5583\...`) in the details.
 
-Confirm it on *your* machine (and find out what your drive logs) before wiring the trigger:
+Confirm it on *your* machine (and find out what your stick logs) before wiring the trigger:
 
 ```powershell
 # Show recent System events that mention a USB VID, newest first
@@ -99,7 +177,7 @@ Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 20001 } -MaxEvents 3 |
 Note the values you get back:
 
 - `ProviderName` — becomes `-EventProvider` if it is not `Microsoft-Windows-UserPnp`.
-- `Id` — becomes `-EventId` if your drive logs something else (some USB storage stacks log `20003` or a Kernel-PnP event; the script does not care which event the task fires on, only that the task fires when *some* USB arrives).
+- `Id` — becomes `-EventId` if your stick logs something else (some USB storage stacks log `20003` or a Kernel-PnP event; the script does not care which event the task fires on, only that the task fires when *some* USB arrives).
 
 To test the script without waiting for a hotplug, you can just run it by hand (Step 3).
 
@@ -107,49 +185,34 @@ To test the script without waiting for a hotplug, you can just run it by hand (S
 
 ## Step 3 — Try the script by hand first
 
-Do this before touching Task Scheduler. Open an elevated PowerShell prompt:
+Do this before touching Task Scheduler. Put a couple of `.wpilog` files in your local log folder (or on the stick's `RobotLogs` folder). Open an elevated PowerShell prompt:
 
 ```powershell
 cd C:\PitLaptopSetup
 
-# 1) Dry-ish run, copy only, nothing ejected, verbose log on the console
-.\scripts\usb-autocopy.ps1 `
+# 1) Dry-ish run: sync both ways, nothing ejected, verbose log on the console
+.\scripts\usb-log-sync.ps1 `
     -VendorProductId 'VID_0781&PID_5583' `
     -SerialNumber    '4C530001234567890' `
-    -DestinationRoot 'C:\UsbCopy' `
-    -LogPath         'C:\Users\Public\usb-autocopy-test.log' `
+    -LocalLogRoot    'C:\RobotLogs' `
+    -LogPath         'C:\Users\Public\usb-log-sync-test.log' `
     -CopyOnly
 
-# 2) Full run: copy then eject
-.\scripts\usb-autocopy.ps1 `
+# 2) Full run: sync then eject
+.\scripts\usb-log-sync.ps1 `
     -VendorProductId 'VID_0781&PID_5583' `
     -SerialNumber    '4C530001234567890' `
-    -DestinationRoot 'C:\UsbCopy' `
-    -LogPath         'C:\Users\Public\usb-autocopy-test.log'
+    -LocalLogRoot    'C:\RobotLogs' `
+    -LogPath         'C:\Users\Public\usb-log-sync-test.log'
 ```
 
-Expected result: the log shows `Matched USB disk #...`, `Copied: ...`, `Copy summary: ...`, then `Drive E: disappeared - eject confirmed.`
+Expected result: the log shows `Matched USB disk #...`, `Pulled: ...` / `Pushed: ...`, `Sync summary: ...`, then `Drive E: disappeared - eject confirmed.`
 
-If the drive is not attached the script logs `No matching USB volume became ready within 60 s. Nothing to do.` and exits 0 — that is the correct behavior for "not my drive", not an error.
+If the stick is not attached the script logs `No matching USB volume became ready within 60 s. Nothing to do.` and exits 0 — that is the correct behavior for "not our stick", not an error.
 
-### Where the copy logic lives (placeholder)
+Area of the stick that is used: `E:\RobotLogs` (created on first run). Anything else on the stick is left alone. The local side is `-LocalLogRoot` (created on first run). Only `.wpilog` and `.hoot` files are considered, on both sides.
 
-Open `scripts/usb-autocopy.ps1` and edit **`Select-FilesToCopy`** (it is clearly marked with `PLACEHOLDER`). It receives the drive root (e.g. `E:\`) and must return file objects, e.g.:
-
-```powershell
-function Select-FilesToCopy {
-    param([string]$SourceRoot)
-
-    Get-ChildItem -LiteralPath $SourceRoot -Recurse -File |
-        Where-Object { $_.Extension -in '.csv', '.xlsx', '.pdf' }
-}
-```
-
-The shipped placeholder selects every `.csv`, `.xlsx` and `.txt` in the tree and logs a warning so it is obvious the default is still in place. Swap in your rule (extension filter, `LastWriteTime` cutoff, a particular subfolder, exclude `\Archive\`, etc.). `Copy-SelectedFiles` preserves the relative folder structure under `-DestinationRoot`, skips files whose size and last-write timestamp already match, and never touches the boot drive.
-
-You can also delete the `Write-Log "Using placeholder..." 'WARN'` line once you have real logic.
-
-> **Handles:** the script closes every file it opens, then calls `Write-VolumeCache` (needs elevation) and asks the Shell to eject. If *another* program sits on a file on the drive, the eject can fail — the script retries for `-EjectTimeoutSeconds` (default 30) and then falls back to `mountvol <letter>: /p`. A failure is logged and returns exit code 1.
+> **Handles:** the script closes every file it opens, then calls `Write-VolumeCache` (needs elevation) and asks the Shell to eject. If *another* program sits on a file on the stick, the eject can fail — the script retries for `-EjectTimeoutSeconds` (default 30) and then falls back to `mountvol <letter>: /p`. A failure is logged and returns exit code 1.
 
 ---
 
@@ -164,21 +227,21 @@ From an elevated PowerShell prompt:
 ```powershell
 cd C:\PitLaptopSetup
 
-.\scripts\install-usb-autocopy-task.ps1 `
+.\scripts\install-usb-log-sync-task.ps1 `
     -VendorProductId 'VID_0781&PID_5583' `
     -SerialNumber    '4C530001234567890' `
-    -DestinationRoot 'C:\UsbCopy' `
-    -LogPath         'C:\ProgramData\UsbAutoCopy\usb-autocopy.log'
+    -LocalLogRoot    'C:\RobotLogs' `
+    -LogPath         'C:\ProgramData\UsbLogSync\usb-log-sync.log'
 ```
 
-It prints the full task XML it registered; re-run with `-Force` to replace an existing `UsbAutoCopy` task. Optional switches: `-TaskName`, `-EventLog`, `-EventProvider`, `-EventId`, `-RunAsUser` (use `SYSTEM` only if the machine must work with nobody logged in — see Troubleshooting), `-ScriptPath`, and the worker's own knobs passed straight through: `-MountTimeoutSeconds`, `-EjectTimeoutSeconds`, `-ArrivalGraceSeconds`, `-CopyOnly`, `-EjectOnly`. Add `-DryRun` to print the generated task XML and exit without registering anything (no admin needed — handy for checking the XML first).
+It prints the full task XML it registered; re-run with `-Force` to replace an existing `UsbLogSync` task. Optional switches: `-TaskName`, `-StickFolder`, `-EventLog`, `-EventProvider`, `-EventId`, `-RunAsUser` (use `SYSTEM` only if the machine must work with nobody logged in — see Troubleshooting), `-ScriptPath`, and the worker's own knobs passed straight through: `-MountTimeoutSeconds`, `-EjectTimeoutSeconds`, `-ArrivalGraceSeconds`, `-CopyOnly`, `-EjectOnly`. Add `-DryRun` to print the generated task XML and exit without registering anything (no admin needed — handy for checking the XML first).
 
 ### Option B — Task Scheduler GUI, click by click
 
 Open **Task Scheduler** → **Task Scheduler Library** → **Create Task…** (not *Create Basic Task*).
 
 **General** tab
-- Name: `UsbAutoCopy`
+- Name: `UsbLogSync`
 - Security options: **Run only when user is logged on** ← required for the Shell "Eject" verb to work. (Choosing "whether user is logged on or not" makes ejection rely on the mountvol fallback and usually breaks it at the lock screen.)
 - **Run with highest privileges** (lets the script flush the write cache and use `mountvol /p`).
 
@@ -205,7 +268,7 @@ Open **Task Scheduler** → **Task Scheduler Library** → **Create Task…** (n
 - Add arguments (single line):
 
   ```
-  -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\PitLaptopSetup\scripts\usb-autocopy.ps1" -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890' -DestinationRoot 'C:\UsbCopy' -LogPath 'C:\ProgramData\UsbAutoCopy\usb-autocopy.log'
+  -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\PitLaptopSetup\scripts\usb-log-sync.ps1" -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890' -LocalLogRoot 'C:\RobotLogs' -StickFolder 'RobotLogs' -LogPath 'C:\ProgramData\UsbLogSync\usb-log-sync.log'
   ```
 
 - Start in (optional): `C:\PitLaptopSetup\scripts`
@@ -218,14 +281,14 @@ Open **Task Scheduler** → **Task Scheduler Library** → **Create Task…** (n
 - If the task is already running: **Do not start a new instance** (overlapping hotplugs don't stomp on each other).
 - Stop the task if it runs longer than: **10 minutes**.
 
-Click OK, sign out/in (or just plug the drive) — the task takes effect immediately.
+Click OK, sign out/in (or just plug the stick) — the task takes effect immediately.
 
 ### Option C — one-line schtasks alternative
 
 ```cmd
-schtasks /create /tn UsbAutoCopy /sc onevent /ec System ^
+schtasks /create /tn UsbLogSync /sc onevent /ec System ^
   /mo "*[System[Provider[@Name='Microsoft-Windows-UserPnp'] and EventID=20001]]" ^
-  /tr "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\PitLaptopSetup\scripts\usb-autocopy.ps1\" -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890' -DestinationRoot 'C:\UsbCopy' -LogPath 'C:\ProgramData\UsbAutoCopy\usb-autocopy.log'" ^
+  /tr "powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"C:\PitLaptopSetup\scripts\usb-log-sync.ps1\" -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890' -LocalLogRoot 'C:\RobotLogs' -StickFolder 'RobotLogs' -LogPath 'C:\ProgramData\UsbLogSync\usb-log-sync.log'" ^
   /ru "%USERDOMAIN%\%USERNAME%" /rl HIGHEST /f
 ```
 
@@ -233,13 +296,13 @@ No delay and no "ignore new instance" policy this way — fine for a quick test,
 
 ### Exported task XML (for reference)
 
-The helper script registers this shape; you can also save it as `usb-autocopy-task.xml` and use **Action → Import Task…** in Task Scheduler:
+The helper script registers this shape; you can also save it as `usb-log-sync-task.xml` and use **Action → Import Task…** in Task Scheduler:
 
 ```xml
 <?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>Runs usb-autocopy.ps1 when Microsoft-Windows-UserPnp event 20001 appears in the System log. Copies files from the matching USB drive and ejects it.</Description>
+    <Description>Runs usb-log-sync.ps1 when Microsoft-Windows-UserPnp event 20001 appears in the System log. Syncs log files between this computer and the matching USB stick, then ejects it.</Description>
     <Author>DOMAIN\User</Author>
   </RegistrationInfo>
   <Triggers>
@@ -278,7 +341,7 @@ The helper script registers this shape; you can also save it as `usb-autocopy-ta
   <Actions Context="Author">
     <Exec>
       <Command>powershell.exe</Command>
-      <Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\PitLaptopSetup\scripts\usb-autocopy.ps1" -VendorProductId 'VID_0781&amp;PID_5583' -SerialNumber '4C530001234567890' -DestinationRoot 'C:\UsbCopy' -LogPath 'C:\ProgramData\UsbAutoCopy\usb-autocopy.log'</Arguments>
+      <Arguments>-NoProfile -NonInteractive -ExecutionPolicy Bypass -File "C:\PitLaptopSetup\scripts\usb-log-sync.ps1" -VendorProductId 'VID_0781&amp;PID_5583' -SerialNumber '4C530001234567890' -LocalLogRoot 'C:\RobotLogs' -StickFolder 'RobotLogs' -LogPath 'C:\ProgramData\UsbLogSync\usb-log-sync.log'</Arguments>
     </Exec>
   </Actions>
 </Task>
@@ -304,7 +367,7 @@ The helper script registers this shape; you can also save it as `usb-autocopy-ta
 Or from PowerShell:
 
 ```powershell
-Get-ScheduledTask -TaskName UsbAutoCopy | Get-ScheduledTaskInfo |
+Get-ScheduledTask -TaskName UsbLogSync | Get-ScheduledTaskInfo |
     Format-List LastRunTime, LastTaskResult, NextRunTime, NumberOfMissedRuns
 
 # TaskScheduler operational log, most recent 20 entries
@@ -312,24 +375,25 @@ Get-WinEvent -LogName 'Microsoft-Windows-TaskScheduler/Operational' -MaxEvents 2
     Select-Object TimeCreated, Id, LevelDisplayName, Message | Format-Table -Wrap
 ```
 
-`LastTaskResult` / exit code `0` means success (including "drive not present, nothing to do"); `1` means the copy or eject failed.
+`LastTaskResult` / exit code `0` means success (including "stick not present, nothing to do"); `1` means the sync or eject failed.
 
 ### Did the script do the right thing?
 
-The script writes a timestamped line per step to `-LogPath` (default `C:\ProgramData\UsbAutoCopy\usb-autocopy.log`):
+The script writes a timestamped line per step to `-LogPath` (default `C:\ProgramData\UsbLogSync\usb-log-sync.log`):
 
 ```
-2026-01-14 09:12:44 [INFO] === usb-autocopy start (PID 8124) ===
-2026-01-14 09:12:44 [INFO] Args: VID/PID='VID_0781&PID_5583' Serial='4C530001234567890' ...
+2026-01-14 09:12:44 [INFO] === usb-log-sync start (PID 8124) ===
+2026-01-14 09:12:44 [INFO] Args: VID/PID='VID_0781&PID_5583' Serial='4C530001234567890' LocalLogRoot='C:\RobotLogs' ...
 2026-01-14 09:12:46 [INFO] Matched USB disk #2: SanDisk Ultra USB Device [USBSTOR\DISK&VEN_SANDISK&PROD_ULTRA&REV_1.00\4C530001234567890]
 2026-01-14 09:12:47 [INFO] Target volume: E: (MYSTICK) Size=31250000000 FileSystem=exFAT
-2026-01-14 09:12:47 [INFO] Selection returned 3 file(s).
-2026-01-14 09:12:47 [INFO] Copied: \Exports\report.csv (18234 bytes)
-2026-01-14 09:12:48 [INFO] Copy summary: 3 copied, 0 skipped, 412334 bytes.
+2026-01-14 09:12:47 [INFO] Pulled: 2026-01-13_18-22-05.wpilog (4821003 bytes)
+2026-01-14 09:12:47 [INFO] Skip (identical): 2026-01-12_09-01-11.wpilog
+2026-01-14 09:12:48 [INFO] Pushed: 2026-01-14_09-15-30.hoot (812340 bytes)
+2026-01-14 09:12:48 [INFO] Sync summary: 1 pulled, 1 pushed, 1 skipped, 0 failed, 5633343 bytes.
 2026-01-14 09:12:48 [INFO] Flushed write cache for E:.
 2026-01-14 09:12:49 [INFO] Sent Shell 'Eject' verb to E:.
 2026-01-14 09:12:51 [INFO] Drive E: disappeared - eject confirmed.
-2026-01-14 09:12:51 [INFO] === usb-autocopy end (exit 0) ===
+2026-01-14 09:12:51 [INFO] === usb-log-sync end (exit 0) ===
 ```
 
 You can also see the same arrival event in the **System** log that the trigger listened for, and a task-start record in **TaskScheduler/Operational** milliseconds later.
@@ -353,18 +417,19 @@ You can also see the same arrival event in the **System** log that the trigger l
   Get-WinEvent -FilterHashtable @{ LogName='System'; ProviderName='Microsoft-Windows-UserPnp'; Id=20001 } -MaxEvents 3
   ```
 - Make sure the task is **Enabled** and you are the same user that's logged on (an `InteractiveToken` task does not run at the sign-in screen).
-- Quick check that the action itself works: `Start-ScheduledTask -TaskName UsbAutoCopy` with the drive plugged in.
+- Quick check that the action itself works: `Start-ScheduledTask -TaskName UsbLogSync` with the stick plugged in.
 
 **Task runs, but the script says "No matching USB volume became ready".**
 - The drive letter hadn't been assigned yet: raise the event trigger delay (5 s → 10 s) or `-MountTimeoutSeconds` (default 60).
 - VID/PID or serial mismatch: compare the log's `Args:` line with Step 1 output. Serial comparison ignores spaces and case but nothing else. Some cheap bridges report an empty serial — in that case omit `-SerialNumber`.
-- The log says `Ignoring disk #N: it arrived ... outside the 120 s arrival window`. The drive was already attached before the event that started the task — this is the guard that stops unrelated hotplugs from ejecting a stick that is already in. Replug the drive, or raise `-ArrivalGraceSeconds` (0 disables the check). `Could not determine when disk #N arrived` means `DEVPKEY_Device_LastArrivalDate` isn't available on this Windows build; the script then falls back to the old behaviour.
+- The log says `Ignoring disk #N: it arrived ... outside the 120 s arrival window`. The stick was already attached before the event that started the task — this is the guard that stops unrelated hotplugs from ejecting a stick that is already in. Replug the stick, or raise `-ArrivalGraceSeconds` (0 disables the check). `Could not determine when disk #N arrived` means `DEVPKEY_Device_LastArrivalDate` isn't available on this Windows build; the script then falls back to the old behaviour.
 - The volume is mounted as RAW/unformatted, or only has unallocated space: the script logs `no usable filesystem` and refuses to touch it (by design).
 
-**The drive matched but nothing was copied.**
-- You are still on the placeholder filter (`.csv`, `.xlsx`, `.txt`). Edit `Select-FilesToCopy`.
-- Files were already in the destination with the same size and timestamp → logged as `Skip (identical)`.
-- Check the log for `Failed to copy ...` lines; permissions on `-DestinationRoot` are the usual culprit. **A failed copy is not silent:** the script then logs `Not ejecting E: because at least one file failed to copy`, leaves the drive mounted so you can retry, and exits `1`. Task Scheduler's `LastTaskResult` shows the failure too.
+**The stick matched but nothing was synced.**
+- There were no `.wpilog` / `.hoot` files in `-LocalLogRoot` or on the stick's `RobotLogs` folder. Check that `-LocalLogRoot` points at the folder where your logs actually live.
+- Files were already on both sides with the same size and timestamp → logged as `Skip (identical)`.
+- A file exists on both sides with different content: the newer one wins and overwrites the older one on the other side. If neither side looks right, check the two timestamps.
+- Check the log for `Failed to sync ...` lines; permissions on `-LocalLogRoot` or a write-protected stick are the usual culprit. **A failed copy is not silent:** the script then logs `Not ejecting E: because at least one file failed to sync`, leaves the drive mounted so you can retry, and exits `1`. Task Scheduler's `LastTaskResult` shows the failure too.
 - `-EjectOnly` was passed by mistake, or the drive is the system drive (logged and skipped on purpose).
 
 **Eject fails / the drive stays mounted.**
@@ -381,8 +446,8 @@ You can also see the same arrival event in the **System** log that the trigger l
 - If the machine sleeps on insertion, `StartWhenAvailable` won't help for a missed trigger; the task will run on the next matching event instead.
 
 **Multiple drives / repeated runs.**
-- `MultipleInstancesPolicy: IgnoreNew` means a second insertion while the first copy is still running is skipped. If that matters, use `-SerialNumber` to keep drives distinct and keep the timeout generous but bounded.
-- Windows can emit several USB events for one insertion (hub, disk, volume). The script is idempotent: it skips files already copied with the same size/timestamp, and once ejected the volume is gone so later runs find nothing.
+- `MultipleInstancesPolicy: IgnoreNew` means a second insertion while the first sync is still running is skipped. If that matters, use `-SerialNumber` to keep drives distinct and keep the timeout generous but bounded.
+- Windows can emit several USB events for one insertion (hub, disk, volume). The script is idempotent: files already on both sides with the same size/timestamp are skipped, and once ejected the volume is gone so later runs find nothing.
 
 **I need this to work when nobody is logged in.**
 - Register the task as `SYSTEM` (`-RunAsUser SYSTEM`) and set `LogonType` to `ServiceAccount` (the helper script detects `SYSTEM`). Copying and `mountvol /p` work; the Shell eject verb does not, so the log will show the fallback path. Accept that the drive is dismounted but may still be powered.
@@ -394,21 +459,22 @@ You can also see the same arrival event in the **System** log that the trigger l
 
 ## Reference
 
-### Worker script parameters (`scripts/usb-autocopy.ps1`)
+### Worker script parameters (`scripts/usb-log-sync.ps1`)
 
 | Parameter | Required | Default | Meaning |
 |---|---|---|---|
 | `-VendorProductId` | yes | — | USB `VID_xxxx&PID_xxxx` fragment matched against the disk's `PNPDeviceID`. |
 | `-SerialNumber` | no | `''` | Matched against disk serial (spaces/case ignored). Omit to match any drive of that model. |
-| `-DestinationRoot` | no | `C:\UsbCopy` | Destination folder; relative paths from the drive are preserved underneath. Created on first match, not on every hotplug. |
-| `-LogPath` | no | `%ProgramData%\UsbAutoCopy\usb-autocopy.log` | Timestamped log. |
+| `-LocalLogRoot` | no | `C:\RobotLogs` | Local folder holding the logs to share. Relative paths from the stick's exchange folder are preserved underneath it. Created on first match, not on every hotplug. |
+| `-StickFolder` | no | `RobotLogs` | Folder name at the root of the stick used as the exchange area. Created on first match. Nothing outside it is touched. |
+| `-LogPath` | no | `%ProgramData%\UsbLogSync\usb-log-sync.log` | Timestamped log. |
 | `-MountTimeoutSeconds` | no | `60` | How long to wait for a matching volume to be mounted and ready. |
 | `-EjectTimeoutSeconds` | no | `30` | How long to wait for the drive to disappear after the eject request. |
-| `-ArrivalGraceSeconds` | no | `120` | Ignore a matching disk that PnP says arrived longer ago than this, so unrelated hotplugs cannot eject a drive that was already attached. `0` disables the check. |
-| `-CopyOnly` | no | off | Copy and leave the drive mounted. |
-| `-EjectOnly` | no | off | Skip the copy and just eject. |
+| `-ArrivalGraceSeconds` | no | `120` | Ignore a matching disk that PnP says arrived longer ago than this, so unrelated hotplugs cannot eject a stick that was already attached. `0` disables the check. |
+| `-CopyOnly` | no | off | Sync and leave the drive mounted. |
+| `-EjectOnly` | no | off | Skip the sync and just eject. |
 
-Exit codes: `0` success or "not my drive"; `1` copy/eject/unhandled failure. If any file fails to copy the drive is **not** ejected and the exit code is `1`. `-CopyOnly` and `-EjectOnly` together are rejected.
+Exit codes: `0` success or "not our stick"; `1` sync/eject/unhandled failure. If any file fails to copy the drive is **not** ejected and the exit code is `1` (even with `-CopyOnly`). `-CopyOnly` and `-EjectOnly` together are rejected.
 
 ### Trigger reference
 
@@ -418,30 +484,30 @@ Exit codes: `0` success or "not my drive"; `1` copy/eject/unhandled failure. If 
 | Provider | `Microsoft-Windows-UserPnp` |
 | Event ID | `20001` |
 | Suggested trigger delay | 5 seconds |
-| Task name | `UsbAutoCopy` |
+| Task name | `UsbLogSync` |
 | Account | Logged-on user, `HighestAvailable` (`InteractiveToken`) |
 | Settings | Ignore new instances; 10-minute limit; allowed on battery |
 
 ### Useful commands
 
 ```powershell
-# Re-register after changing the drive configuration
-.\scripts\install-usb-autocopy-task.ps1 -VendorProductId 'VID_xxxx&PID_xxxx' -SerialNumber 'SERIAL' -Force
+# Re-register after changing the stick configuration
+.\scripts\install-usb-log-sync-task.ps1 -VendorProductId 'VID_xxxx&PID_xxxx' -SerialNumber 'SERIAL' -Force
 
 # Inspect the registered task
-Get-ScheduledTask -TaskName UsbAutoCopy | Format-List *
-schtasks /query /tn UsbAutoCopy /xml
+Get-ScheduledTask -TaskName UsbLogSync | Format-List *
+schtasks /query /tn UsbLogSync /xml
 
-# Run it now (drive plugged in), then check the result
-Start-ScheduledTask -TaskName UsbAutoCopy
-Get-ScheduledTaskInfo -TaskName UsbAutoCopy
+# Run it now (stick plugged in), then check the result
+Start-ScheduledTask -TaskName UsbLogSync
+Get-ScheduledTaskInfo -TaskName UsbLogSync
 
 # Disable / remove
-Disable-ScheduledTask -TaskName UsbAutoCopy
-Unregister-ScheduledTask -TaskName UsbAutoCopy -Confirm:$false
+Disable-ScheduledTask -TaskName UsbLogSync
+Unregister-ScheduledTask -TaskName UsbLogSync -Confirm:$false
 
 # Tail the log in a second window while testing
-Get-Content 'C:\ProgramData\UsbAutoCopy\usb-autocopy.log' -Wait -Tail 20
+Get-Content 'C:\ProgramData\UsbLogSync\usb-log-sync.log' -Wait -Tail 20
 ```
 
 ---
@@ -450,9 +516,9 @@ Get-Content 'C:\ProgramData\UsbAutoCopy\usb-autocopy.log' -Wait -Tail 20
 
 - The script refuses to operate on the drive Windows booted from, whatever its hardware ID.
 - Only disks that PnP reports as having arrived within `-ArrivalGraceSeconds` are acted on. That check needs `Get-PnpDeviceProperty` and `DEVPKEY_Device_LastArrivalDate`; if either is missing the script logs a warning and behaves as if the check were off.
-- `Get-ChildItem -Recurse` in PowerShell 5.1 walks junctions/symlinks, so the placeholder filter skips every reparse point. Keep that guard if you rewrite `Select-FilesToCopy` — a crafted drive can otherwise point the walk at `C:\`.
-- The placeholder filter is deliberately simple and logs a warning each run until you replace it.
-- The copy is a plain `Copy-Item` per file with no retry; a partially copied file is simply overwritten on the next insertion (same size/timestamp check) — if you need atomicity, copy to `*.partial` and rename in `Select-FilesToCopy`/`Copy-SelectedFiles`.
-- The "already copied" check compares size and a ±3 s timestamp window (FAT32 stores 2 s resolution, exFAT rounds), so a byte-identical file is skipped even though its ticks differ.
-- The task runs as whichever account registered it; the destination folder and log path must be writable by that account.
+- Only `.wpilog` and `.hoot` files anywhere under `-LocalLogRoot` and `<stick>:\<StickFolder>` (subfolders included, relative paths preserved) are considered. Everything else on either side is left alone, and nothing is ever deleted.
+- The tree walks are done by hand and skip every reparse point — file or directory — because PowerShell 5.1's `Get-ChildItem -Recurse` follows junctions/symlinks and a crafted stick could otherwise point the walk at `C:\`.
+- The sync is a plain `Copy-Item` per file with no retry. If a copy fails part-way, the partial destination file is removed so the next insertion retries it cleanly (instead of the fresh timestamp making the half-written copy look "newer"). If you need atomicity, copy to `*.partial` and rename.
+- The "identical" check compares size and a ±3 s timestamp window (FAT32 stores 2 s resolution, exFAT rounds), so a byte-identical file is skipped even though its ticks differ.
+- The task runs as whichever account registered it; `-LocalLogRoot` and `-LogPath` must be writable by that account.
 - All device matching is by VID/PID/serial only — no mounting by label, no volume GUIDs, no encryption or BitLocker handling.

@@ -1,51 +1,53 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Registers the "UsbAutoCopy" scheduled task, triggered by a USB-arrival event.
+    Registers the "UsbLogSync" scheduled task, triggered by a USB-arrival event.
 
 .DESCRIPTION
     Run from an elevated PowerShell prompt. Creates a Task Scheduler task whose
     trigger is an "On an event" subscription against the System log
     (Microsoft-Windows-UserPnp, Event ID 20001 by default) and whose action runs
-    usb-autocopy.ps1 for the currently logged-on user.
+    usb-log-sync.ps1 for the currently logged-on user.
 
     The task is registered with an XML definition because New-ScheduledTaskTrigger
     cannot build event triggers.
 
 .EXAMPLE
-    .\install-usb-autocopy-task.ps1 -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'
+    .\install-usb-log-sync-task.ps1 -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'
 
 .EXAMPLE
     # Overwrite an existing task and log to a custom path
-    .\install-usb-autocopy-task.ps1 -VendorProductId 'VID_090C&PID_1000' -Force `
-        -LogPath 'C:\Logs\usb-autocopy.log'
+    .\install-usb-log-sync-task.ps1 -VendorProductId 'VID_090C&PID_1000' -Force `
+        -LogPath 'C:\Logs\usb-log-sync.log'
 
 .NOTES
     Requires administrator rights (the task is registered with HighestAvailable).
 #>
 [CmdletBinding()]
 param(
-    [string]$TaskName = 'UsbAutoCopy',
+    [string]$TaskName = 'UsbLogSync',
 
     [Parameter(Mandatory)]
     [string]$VendorProductId,
 
     [string]$SerialNumber = '',
 
-    # Defaults to usb-autocopy.ps1 next to this script; resolved in the body
+    # Defaults to usb-log-sync.ps1 next to this script; resolved in the body
     # because $PSScriptRoot is not yet populated when param defaults are evaluated.
     [string]$ScriptPath = '',
 
-    [string]$DestinationRoot = 'C:\UsbCopy',
+    [string]$LocalLogRoot = 'C:\RobotLogs',
 
-    [string]$LogPath = "$env:ProgramData\UsbAutoCopy\usb-autocopy.log",
+    [string]$StickFolder = 'RobotLogs',
 
-    # Passed straight through to usb-autocopy.ps1 - see its comment-based help.
+    [string]$LogPath = "$env:ProgramData\UsbLogSync\usb-log-sync.log",
+
+    # Passed straight through to usb-log-sync.ps1 - see its comment-based help.
     [int]$MountTimeoutSeconds = 60,
     [int]$EjectTimeoutSeconds = 30,
     [int]$ArrivalGraceSeconds = 120,
 
-    # Passed straight through to usb-autocopy.ps1 (mutually exclusive).
+    # Passed straight through to usb-log-sync.ps1 (mutually exclusive).
     [switch]$CopyOnly,
     [switch]$EjectOnly,
 
@@ -71,7 +73,7 @@ $ErrorActionPreference = 'Stop'
 
 if (-not $ScriptPath) {
     $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
-    $ScriptPath = Join-Path $scriptDir 'usb-autocopy.ps1'
+    $ScriptPath = Join-Path $scriptDir 'usb-log-sync.ps1'
 }
 if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
     throw "Script not found: $ScriptPath"
@@ -92,7 +94,8 @@ if ($CopyOnly -and $EjectOnly) {
 $singleQuotedValues = @(
     [pscustomobject]@{ Name = 'VendorProductId'; Value = $VendorProductId }
     [pscustomobject]@{ Name = 'SerialNumber'; Value = $SerialNumber }
-    [pscustomobject]@{ Name = 'DestinationRoot'; Value = $DestinationRoot }
+    [pscustomobject]@{ Name = 'LocalLogRoot'; Value = $LocalLogRoot }
+    [pscustomobject]@{ Name = 'StickFolder'; Value = $StickFolder }
     [pscustomobject]@{ Name = 'LogPath'; Value = $LogPath }
 )
 foreach ($entry in $singleQuotedValues) {
@@ -120,7 +123,8 @@ $argList = @(
     '-ExecutionPolicy Bypass'
     '-File', $quotedScript
     '-VendorProductId', "'$VendorProductId'"
-    '-DestinationRoot', "'$DestinationRoot'"
+    '-LocalLogRoot', "'$LocalLogRoot'"
+    '-StickFolder', "'$StickFolder'"
     "-LogPath '$LogPath'"
     '-MountTimeoutSeconds', $MountTimeoutSeconds
     '-EjectTimeoutSeconds', $EjectTimeoutSeconds
@@ -142,7 +146,7 @@ $escapedArguments    = [System.Security.SecurityElement]::Escape($arguments)
 $escapedUser         = [System.Security.SecurityElement]::Escape($RunAsUser)
 $logonType           = if ($RunAsUser -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$') { 'ServiceAccount' } else { 'InteractiveToken' }
 $escapedDescription  = [System.Security.SecurityElement]::Escape(
-    "Runs $ScriptPath when $EventProvider event $EventId appears in the $EventLog log. Copies files from the matching USB drive and ejects it."
+    "Runs $ScriptPath when $EventProvider event $EventId appears in the $EventLog log. Syncs log files between this computer and the matching USB stick, then ejects it."
 )
 
 $taskXml = @"
@@ -218,4 +222,4 @@ Write-Host ""
 Write-Host "Test it now without unplugging anything:"
 Write-Host "  Start-ScheduledTask -TaskName '$TaskName'"
 Write-Host "Or run the script directly:"
-Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -VendorProductId '$VendorProductId' -DestinationRoot '$DestinationRoot' -CopyOnly"
+Write-Host "  powershell -NoProfile -ExecutionPolicy Bypass -File `"$ScriptPath`" -VendorProductId '$VendorProductId' -LocalLogRoot '$LocalLogRoot' -StickFolder '$StickFolder' -CopyOnly"

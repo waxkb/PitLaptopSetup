@@ -1,12 +1,13 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Copies files from a specific USB drive when it is inserted, then ejects it.
+    Syncs log files between this computer and a specific USB stick when it is
+    inserted, then ejects it.
 
 .DESCRIPTION
     Designed to be started by Windows Task Scheduler from an "On an event" trigger
     (System log, Microsoft-Windows-UserPnp, Event ID 20001). Because Task Scheduler
-    cannot filter events by device, this script decides whether the drive that just
+    cannot filter events by device, this script decides whether the stick that just
     arrived is the one we care about by matching the USB vendor/product ID
     (VID_xxxx&PID_xxxx) and, optionally, the serial number.
 
@@ -14,23 +15,26 @@
       1. Wait up to -MountTimeoutSeconds for a matching USB disk with a ready volume.
          Disks that PnP says were already attached before this event are ignored
          (see -ArrivalGraceSeconds): the task fires for every USB arrival, and plugging
-         in a mouse must not copy and eject a stick that is already in the laptop.
-      2. Copy files chosen by Select-FilesToCopy (PLACEHOLDER - edit this function).
+         in a mouse must not sync and eject a stick that is already in the laptop.
+      2. Two-way sync between the local log folder (-LocalLogRoot) and the log folder
+         on the stick (-StickFolder): logs on the stick are copied to the computer,
+         logs on the computer are copied to the stick. Newest copy wins, identical
+         files are skipped, relative paths are preserved.
       3. Flush and eject the drive (Shell "Eject" verb, with mountvol /p fallback).
 
     Exit codes: 0 = success or "not our drive", 1 = failure. A file that fails to copy
     leaves the drive mounted (no eject) and makes the script exit 1.
 
 .EXAMPLE
-    .\usb-autocopy.ps1 -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'
+    .\usb-log-sync.ps1 -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'
 
 .EXAMPLE
-    # Copy only; leave the drive mounted
-    .\usb-autocopy.ps1 -VendorProductId 'VID_090C&PID_1000' -CopyOnly
+    # Sync only; leave the drive mounted
+    .\usb-log-sync.ps1 -VendorProductId 'VID_090C&PID_1000' -CopyOnly
 
 .EXAMPLE
     # Eject only (useful for testing the eject path by itself)
-    .\usb-autocopy.ps1 -VendorProductId 'VID_090C&PID_1000' -EjectOnly
+    .\usb-log-sync.ps1 -VendorProductId 'VID_090C&PID_1000' -EjectOnly
 #>
 [CmdletBinding()]
 param(
@@ -42,13 +46,17 @@ param(
     # same model - the VID/PID alone cannot tell them apart.
     [string]$SerialNumber = '',
 
-    # Where the copied files land. Relative paths from the USB drive are preserved.
+    # Local folder that holds the logs you want to share (e.g. your project's logs folder).
+    # Relative paths from the stick are preserved underneath it.
     # Deliberately not Mandatory: PowerShell prompts for a Mandatory parameter even when
     # it has a default value, which would hang the task (and break the examples below).
-    [string]$DestinationRoot = 'C:\UsbCopy',
+    [string]$LocalLogRoot = 'C:\RobotLogs',
+
+    # Folder name on the USB stick used as the exchange area.
+    [string]$StickFolder = 'RobotLogs',
 
     # Path to the log file. Created if missing.
-    [string]$LogPath = "$env:ProgramData\UsbAutoCopy\usb-autocopy.log",
+    [string]$LogPath = "$env:ProgramData\UsbLogSync\usb-log-sync.log",
 
     # How long to keep looking for the volume to appear and become ready.
     [int]$MountTimeoutSeconds = 60,
@@ -58,19 +66,23 @@ param(
 
     # The scheduled task fires on EVERY USB arrival (mouse, keyboard, hub), so a matching
     # drive that has been attached for hours must not be touched - otherwise plugging in a
-    # mouse would copy and eject the stick that is already sitting there. Only disks PnP
+    # mouse would sync and eject the stick that is already sitting there. Only disks PnP
     # reports as having arrived within this many seconds are considered. 0 disables the check.
     [int]$ArrivalGraceSeconds = 120,
 
-    # Do not eject after copying.
+    # Do not eject after syncing.
     [switch]$CopyOnly,
 
-    # Skip copying; only wait for the drive and eject it.
+    # Skip syncing; only wait for the drive and eject it.
     [switch]$EjectOnly
 )
 
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+
+# The log file types this stick is used to shuttle around: AdvantageKit (.wpilog) and
+# Phoenix (.hoot). Anything else on the stick or in the local folder is ignored.
+$script:LogExtensions = @('.wpilog', '.hoot')
 
 # Hotplug events can fire before Windows finishes mounting the volume, and the
 # Shell eject verb needs a moment to release the handle. A timestamped log is
@@ -118,20 +130,43 @@ function Normalize-Serial {
     return ($Value -replace '\s', '').ToUpperInvariant()
 }
 
+function Get-DiskParentId {
+    <#
+        Best effort: returns the parent device instance ID of a disk, e.g.
+        'USB\VID_0781&PID_5583\4C530001234567890' for a USB stick. The USB
+        VID_xxxx&PID_xxxx fragment lives on that parent node, not on the disk's own
+        instance ID (which looks like USBSTOR\DISK&VEN_...\...).
+        Returns '' when PnP cannot tell us.
+    #>
+    param([string]$InstanceId)
+
+    if (-not (Get-Command -Name Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return '' }
+    try {
+        $parent = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop
+        if ($parent -and $parent.Data) { return [string]$parent.Data }
+    }
+    catch {
+        # No such property or the device vanished mid-query.
+    }
+    return ''
+}
+
 function Get-UsbDiskInfo {
     <#
         Returns every disk Windows currently sees on a USB interface, with the
-        identifiers needed to recognise our drive. Win32_DiskDrive exposes the
-        instance ID ("USBSTOR\DISK&VEN_...\SERIAL") and the serial separately.
+        identifiers needed to recognise our stick. Win32_DiskDrive exposes the
+        instance ID ("USBSTOR\DISK&VEN_...\SERIAL") and the serial separately;
+        the parent device ID is where the USB VID_xxxx&PID_xxxx fragment lives.
     #>
     Get-CimInstance -ClassName Win32_DiskDrive -Filter "InterfaceType = 'USB'" |
         ForEach-Object {
             [pscustomobject]@{
-                DiskIndex    = [int]$_.Index
-                Model        = [string]$_.Model
-                PnpDeviceId  = [string]$_.PNPDEVICEID
-                SerialNumber = [string]$_.SerialNumber
-                SizeBytes    = [int64]$_.Size
+                DiskIndex      = [int]$_.Index
+                Model          = [string]$_.Model
+                PnpDeviceId    = [string]$_.PNPDEVICEID
+                ParentDeviceId = Get-DiskParentId -InstanceId ([string]$_.PNPDEVICEID)
+                SerialNumber   = [string]$_.SerialNumber
+                SizeBytes      = [int64]$_.Size
             }
         }
 }
@@ -142,7 +177,16 @@ function Test-DiskMatches {
         [string]$VidPid,
         [string]$Serial
     )
-    if ($Disk.PnpDeviceId -notmatch [regex]::Escape($VidPid)) { return $false }
+    # Match against both the disk instance ID (USBSTOR\DISK&VEN_...&PROD_...\serial) and
+    # the parent USB device ID (USB\VID_xxxx&PID_xxxx\serial), so either the VID/PID form
+    # shown in Device Manager's "Hardware Ids" or the VEN_/PROD_ form from Win32_DiskDrive
+    # works.
+    $targets = @($Disk.PnpDeviceId, $Disk.ParentDeviceId) | Where-Object { $_ }
+    $matched = $false
+    foreach ($target in $targets) {
+        if ($target -match [regex]::Escape($VidPid)) { $matched = $true; break }
+    }
+    if (-not $matched) { return $false }
     if ($Serial) {
         $want = Normalize-Serial $Serial
         $have = Normalize-Serial $Disk.SerialNumber
@@ -294,106 +338,164 @@ function Get-ReadyUsbVolume {
 }
 
 # =============================================================================
-# PLACEHOLDER: how to decide which files to copy
+# Log sync
 # =============================================================================
-function Select-FilesToCopy {
+function Get-LogFiles {
     <#
-        Return objects with at least FullName (and ideally Length / LastWriteTimeUtc
-        so identical files can be skipped). $SourceRoot is the root of the USB
-        volume, e.g. 'E:\'.
-
-        Replace the body below with your real selection logic. Common patterns:
-
-          # By extension
-          Get-ChildItem -LiteralPath $SourceRoot -Recurse -File |
-              Where-Object { $_.Extension -in '.csv', '.xlsx', '.pdf' }
-
-          # Only files changed in the last week
-          Get-ChildItem -LiteralPath $SourceRoot -Recurse -File |
-              Where-Object { $_.LastWriteTime -gt (Get-Date).AddDays(-7) }
-
-          # Only files under a specific folder, two levels deep
-          Get-ChildItem -LiteralPath (Join-Path $SourceRoot 'Exports') -Recurse -Depth 2 -File
-
-          # Everything not already archived
-          Get-ChildItem -LiteralPath $SourceRoot -Recurse -File |
-              Where-Object { $_.FullName -notmatch '\\Archive\\' }
+        Lists the log files under $Root with paths relative to $Root. The directory walk
+        is done by hand rather than with Get-ChildItem -Recurse because PowerShell 5.1
+        follows directory junctions/symlinks when recursing, so a crafted stick could
+        otherwise point the walk at C:\. Every reparse point - file or directory - is
+        skipped here.
     #>
-    param([string]$SourceRoot)
+    param([string]$Root)
 
-    Write-Log "Using placeholder file selection in Select-FilesToCopy." 'WARN'
+    if (-not (Test-Path -LiteralPath $Root -PathType Container)) { return @() }
 
-    Get-ChildItem -LiteralPath $SourceRoot -Recurse -File -Force -ErrorAction SilentlyContinue |
-        Where-Object {
-            # PowerShell 5.1 -Recurse walks junctions/symlinks, so a crafted drive can
-            # point back at C:\ or at itself. Skip every reparse point.
-            -not ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -and
-            $_.Extension -in '.csv', '.xlsx', '.txt'
-        } |
-        Select-Object FullName, Length, LastWriteTimeUtc
+    $rootFull = (Resolve-Path -LiteralPath $Root).Path
+    $results = New-Object System.Collections.ArrayList
+    $pending = New-Object System.Collections.Stack
+    $pending.Push($rootFull)
+
+    while ($pending.Count -gt 0) {
+        $dir = [string]$pending.Pop()
+        try {
+            $entries = (New-Object System.IO.DirectoryInfo($dir)).GetFileSystemInfos()
+        }
+        catch {
+            continue
+        }
+
+        foreach ($entry in $entries) {
+            if ($entry.Attributes -band [System.IO.FileAttributes]::ReparsePoint) { continue }
+            if ($entry -is [System.IO.DirectoryInfo]) {
+                $pending.Push($entry.FullName)
+                continue
+            }
+            if ($script:LogExtensions -notcontains $entry.Extension.ToLowerInvariant()) { continue }
+            [void]$results.Add([pscustomobject]@{
+                FullName         = $entry.FullName
+                Relative         = $entry.FullName.Substring($rootFull.Length).TrimStart('\', '/')
+                Length           = [int64]$entry.Length
+                LastWriteTimeUtc = $entry.LastWriteTimeUtc
+            })
+        }
+    }
+
+    return $results.ToArray()
 }
-# =============================================================================
 
-function Copy-SelectedFiles {
+function Test-IdenticalFile {
     param(
-        [string]$SourceRoot,
-        [string]$DestinationRoot,
-        [object[]]$Files
+        [string]$Path,
+        [pscustomobject]$File
+    )
+    $item = Get-Item -LiteralPath $Path -ErrorAction Stop
+    # Time comparison is a window rather than an exact match: FAT32 stores 2 s
+    # resolution and exFAT rounds, so a byte-identical copy rarely ends up with the
+    # exact same ticks and would be re-copied on every insertion.
+    $drift = [math]::Abs(($item.LastWriteTimeUtc - $File.LastWriteTimeUtc).TotalSeconds)
+    return ($item.Length -eq $File.Length -and $drift -lt 3)
+}
+
+function Sync-LogFiles {
+    <#
+        Two-way sync between $LocalRoot and the stick exchange folder
+        (<stick>:\$StickFolder). For each relative path:
+          - on the stick only  -> copy to local   ("Pulled")
+          - on the computer only -> copy to stick ("Pushed")
+          - on both, identical -> skip
+          - on both, different -> newest LastWriteTimeUtc wins
+        Returns counters so the caller can report and decide whether to eject.
+    #>
+    param(
+        [string]$LocalRoot,
+        [string]$StickRoot,
+        [string]$StickFolder
     )
 
-    $copied = 0
-    $skipped = 0
-    $failed = 0
+    $stickDir = Join-Path $StickRoot $StickFolder
+    if (-not (Test-Path -LiteralPath $stickDir)) {
+        New-Item -ItemType Directory -Path $stickDir -Force | Out-Null
+        Write-Log "Created exchange folder '$StickFolder' on the USB drive."
+    }
+    if (-not (Test-Path -LiteralPath $LocalRoot)) {
+        New-Item -ItemType Directory -Path $LocalRoot -Force | Out-Null
+        Write-Log "Created local log folder '$LocalRoot'."
+    }
+
+    $localMap = @{}
+    foreach ($file in @(Get-LogFiles -Root $LocalRoot)) {
+        $localMap[$file.Relative.ToLowerInvariant()] = $file
+    }
+    $stickMap = @{}
+    foreach ($file in @(Get-LogFiles -Root $stickDir)) {
+        $stickMap[$file.Relative.ToLowerInvariant()] = $file
+    }
+
+    $pulled = 0; $pushed = 0; $skipped = 0; $failed = 0
     $bytes = [int64]0
 
-    foreach ($file in $Files) {
-        try {
-            $sourcePath = [string]$file.FullName
+    $keys = @(@($localMap.Keys) + @($stickMap.Keys) | Sort-Object -Unique)
 
-            # Guard against a custom Select-FilesToCopy handing back a relative path, a
-            # directory, or something on another drive - the relative-path math below
-            # would otherwise silently produce nonsense.
-            if (-not $sourcePath.StartsWith($SourceRoot, [System.StringComparison]::OrdinalIgnoreCase)) {
-                throw "path '$sourcePath' is not under the source root '$SourceRoot'"
+    foreach ($key in $keys) {
+        $localFile = if ($localMap.ContainsKey($key)) { $localMap[$key] } else { $null }
+        $stickFile = if ($stickMap.ContainsKey($key)) { $stickMap[$key] } else { $null }
+        $destPath = $null
+
+        try {
+            $source = $null
+            $destRoot = $null
+            $direction = $null
+
+            if ($stickFile -and -not $localFile) {
+                $source = $stickFile; $destRoot = $LocalRoot; $direction = 'pulled'
+            }
+            elseif ($localFile -and -not $stickFile) {
+                $source = $localFile; $destRoot = $stickDir; $direction = 'pushed'
+            }
+            else {
+                $localPath = Join-Path $LocalRoot $localFile.Relative
+                if (Test-IdenticalFile -Path $localPath -File $stickFile) {
+                    Write-Log "Skip (identical): $($localFile.Relative)"
+                    $skipped++
+                    continue
+                }
+                if ($stickFile.LastWriteTimeUtc -gt $localFile.LastWriteTimeUtc) {
+                    $source = $stickFile; $destRoot = $LocalRoot; $direction = 'pulled'
+                }
+                else {
+                    $source = $localFile; $destRoot = $stickDir; $direction = 'pushed'
+                }
             }
 
-            $relative = $sourcePath.Substring($SourceRoot.Length).TrimStart('\', '/')
-            $destPath = Join-Path $DestinationRoot $relative
+            $destPath = Join-Path $destRoot $source.Relative
             $destDir = Split-Path -Parent $destPath
-
             if (-not (Test-Path -LiteralPath $destDir)) {
                 New-Item -ItemType Directory -Path $destDir -Force | Out-Null
             }
 
-            # Skip files that are already there with the same size and timestamp. The
-            # time comparison is a window rather than an exact match: FAT32 stores 2 s
-            # resolution and exFAT rounds, so a byte-identical copy rarely ends up with
-            # the exact same ticks and would be re-copied on every insertion.
-            $sourceItem = Get-Item -LiteralPath $sourcePath -ErrorAction Stop
-            if (Test-Path -LiteralPath $destPath) {
-                $destItem = Get-Item -LiteralPath $destPath
-                $drift = [math]::Abs(($destItem.LastWriteTimeUtc - $sourceItem.LastWriteTimeUtc).TotalSeconds)
-                if ($destItem.Length -eq $sourceItem.Length -and $drift -lt 3) {
-                    Write-Log "Skip (identical): $relative"
-                    $skipped++
-                    continue
-                }
-            }
-
-            Copy-Item -LiteralPath $sourcePath -Destination $destPath -Force -ErrorAction Stop
-            $copied++
-            $bytes += $sourceItem.Length
-            Write-Log "Copied: $relative ($($sourceItem.Length) bytes)"
+            Copy-Item -LiteralPath $source.FullName -Destination $destPath -Force -ErrorAction Stop
+            if ($direction -eq 'pulled') { $pulled++ } else { $pushed++ }
+            $bytes += $source.Length
+            Write-Log ("{0}: {1} ({2} bytes)" -f (Get-Culture).TextInfo.ToTitleCase($direction), $source.Relative, $source.Length)
         }
         catch {
             $failed++
-            Write-Log "Failed to copy '$($file.FullName)': $($_.Exception.Message)" 'ERROR'
+            Write-Log "Failed to sync '$key': $($_.Exception.Message)" 'ERROR'
+            # A failed Copy-Item can leave a partial file behind carrying a fresh
+            # timestamp, which would then look "newer" and overwrite the good copy on the
+            # other side next run. Remove it so the next sync retries cleanly.
+            if ($destPath -and (Test-Path -LiteralPath $destPath)) {
+                Remove-Item -LiteralPath $destPath -Force -ErrorAction SilentlyContinue
+            }
         }
     }
 
-    Write-Log "Copy summary: $copied copied, $skipped skipped, $failed failed, $bytes bytes."
+    Write-Log "Sync summary: $pulled pulled, $pushed pushed, $skipped skipped, $failed failed, $bytes bytes."
     return [pscustomobject]@{
-        Copied  = $copied
+        Pulled  = $pulled
+        Pushed  = $pushed
         Skipped = $skipped
         Failed  = $failed
         Bytes   = $bytes
@@ -498,6 +600,7 @@ function Dismount-UsbDrive {
     }
 
     Write-Log "Drive $drive is still mounted after $TimeoutSeconds s; trying mountvol /p." 'WARN'
+
     try {
         $output = & mountvol.exe $drive /p 2>&1
         Write-Log "mountvol output: $($output -join ' | ')"
@@ -527,13 +630,13 @@ if ($CopyOnly -and $EjectOnly) {
 $exitCode = 0
 
 try {
-    Write-Log "=== usb-autocopy start (PID $PID) ==="
-    Write-Log "Args: VID/PID='$VendorProductId' Serial='$SerialNumber' Dest='$DestinationRoot' CopyOnly=$CopyOnly EjectOnly=$EjectOnly ArrivalGraceSeconds=$ArrivalGraceSeconds"
+    Write-Log "=== usb-log-sync start (PID $PID) ==="
+    Write-Log "Args: VID/PID='$VendorProductId' Serial='$SerialNumber' LocalLogRoot='$LocalLogRoot' StickFolder='$StickFolder' CopyOnly=$CopyOnly EjectOnly=$EjectOnly ArrivalGraceSeconds=$ArrivalGraceSeconds"
 
     $usb = Get-ReadyUsbVolume -VidPid $VendorProductId -Serial $SerialNumber `
         -TimeoutSeconds $MountTimeoutSeconds -GraceSeconds $ArrivalGraceSeconds
     if (-not $usb) {
-        # This is the normal path for every USB insertion that is not our drive.
+        # This is the normal path for every USB insertion that is not our stick.
         Write-Log "No matching USB volume became ready within $MountTimeoutSeconds s. Nothing to do."
         exit 0
     }
@@ -542,40 +645,26 @@ try {
     $sourceRoot = "$driveLetter`:\"
     Write-Log "Target volume: $driveLetter`: ($($usb.Volume.FileSystemLabel)) Size=$($usb.Volume.Size) FileSystem=$($usb.Volume.FileSystem)"
 
-    $copyFailed = $false
+    $syncFailed = $false
 
     if (-not $EjectOnly) {
-        # Only create the destination once we know there is a drive to copy from: this
-        # script runs on every USB arrival, including the ones that are none of our business.
-        if (-not (Test-Path -LiteralPath $DestinationRoot)) {
-            New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
-            Write-Log "Created destination root '$DestinationRoot'."
-        }
-
-        $files = @(Select-FilesToCopy -SourceRoot $sourceRoot)
-        Write-Log "Selection returned $($files.Count) file(s)."
-
-        if ($files.Count -gt 0) {
-            $copy = Copy-SelectedFiles -SourceRoot $sourceRoot -DestinationRoot $DestinationRoot -Files $files
-            if ($copy.Failed -gt 0) {
-                $copyFailed = $true
-                Write-Log "$($copy.Failed) file(s) failed to copy." 'ERROR'
-            }
-        }
-        else {
-            Write-Log "No files selected; nothing to copy."
+        $sync = Sync-LogFiles -LocalRoot $LocalLogRoot -StickRoot $sourceRoot -StickFolder $StickFolder
+        if ($sync.Failed -gt 0) {
+            $syncFailed = $true
+            Write-Log "$($sync.Failed) file(s) failed to sync." 'ERROR'
         }
         Clear-VolumeWriteCache -DriveLetter $driveLetter
     }
 
-    if ($CopyOnly) {
-        Write-Log "-CopyOnly set; leaving $driveLetter`: mounted."
-    }
-    elseif ($copyFailed) {
-        # Never eject after a partial copy: the user would assume the data is safely off
-        # the drive. Leave it mounted so the failure can be inspected and retried.
-        Write-Log "Not ejecting $driveLetter`: because at least one file failed to copy." 'ERROR'
+    if ($syncFailed) {
+        # Never eject after a partial sync: the user would assume the logs are safely
+        # copied. Leave the drive mounted so the failure can be inspected and retried.
+        # This takes precedence over -CopyOnly so a failed sync is never reported as success.
+        Write-Log "Not ejecting $driveLetter`: because at least one file failed to sync." 'ERROR'
         $exitCode = 1
+    }
+    elseif ($CopyOnly) {
+        Write-Log "-CopyOnly set; leaving $driveLetter`: mounted."
     }
     elseif (-not (Dismount-UsbDrive -DriveLetter $driveLetter -TimeoutSeconds $EjectTimeoutSeconds)) {
         $exitCode = 1
@@ -586,7 +675,7 @@ catch {
     $exitCode = 1
 }
 finally {
-    Write-Log "=== usb-autocopy end (exit $exitCode) ==="
+    Write-Log "=== usb-log-sync end (exit $exitCode) ==="
 }
 
 exit $exitCode
