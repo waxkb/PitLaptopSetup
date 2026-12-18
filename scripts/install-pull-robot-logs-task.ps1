@@ -121,12 +121,16 @@ if ($existing -and -not $Force -and -not $DryRun) {
 
 # ---- Build the action ---------------------------------------------------------
 $quotedScript = '"' + $ScriptPath + '"'
+# Format the double with the invariant culture: the joined argument string is written
+# with the current culture otherwise, and "1.5" would become "1,5" on comma-decimal
+# locales (which the task would then fail to bind).
+$hoursText = $Hours.ToString([System.Globalization.CultureInfo]::InvariantCulture)
 $argList = @(
     '-NoProfile'
     '-NonInteractive'
     '-ExecutionPolicy Bypass'
     '-File', $quotedScript
-    '-Hours', $Hours
+    '-Hours', $hoursText
     "-Dest '$Dest'"
     "-LogPath '$LogPath'"
 )

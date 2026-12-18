@@ -12,6 +12,68 @@ insertion carries them to another laptop.
 
 ---
 
+## One-shot installer (both parts at once)
+
+`install-pit-laptop.cmd` (repo root) runs `scripts/install-all.ps1`, which sets up both
+parts in one guided pass. Clone the repo onto the laptop's disk first (not a USB stick —
+the scheduled tasks embed the repo path).
+
+```
+install-pit-laptop.cmd        # double-click: prompts for UAC, then walks through everything
+```
+
+or from an elevated PowerShell prompt:
+
+```powershell
+cd C:\PitLaptopSetup
+.\scripts\install-all.ps1
+```
+
+What it does, in order:
+
+1. **Prerequisites** — admin, Python 3 (auto-detected, pinned in the task), Windows
+   OpenSSH client (installs the `OpenSSH.Client` capability if missing), repo files.
+2. **Shared log folder** — creates `C:\RobotLogs`.
+3. **Robot SSH key** — tests non-interactive login; if that is not set up yet, pauses so
+   you can tether the robot ("press Enter when tethered"), generates a key if needed,
+   seeds `known_hosts`, appends the public key to `/home/lvuser/.ssh/authorized_keys` in
+   one `ssh` call (which may ask for the lvuser password), then re-tests.
+4. **USB stick** — reuses the stick already configured in `UsbLogSync`, or uses
+   `-VendorProductId`/`-SerialNumber`, or prompts **"Insert the USB log stick now"** and
+   reads its VID/PID and serial from PnP (it also waits for the drive letter and creates
+   the exchange folder on the stick).
+5. **Scheduled tasks** — registers `PullRobotLogs` and `UsbLogSync`. Tasks whose
+   configuration already matches are left alone (unless `-Force`); disabled tasks are
+   re-enabled.
+6. **Verify** — both tasks exist and are enabled, the robot pull worker runs with
+   `-DryRun`, and the USB worker runs once with `-CopyOnly` (syncs both ways, does not
+   eject).
+
+Re-running is safe: existing configuration is reused, the SSH key step is skipped when
+passwordless login already works, and nothing is re-registered when it already matches.
+
+| Switch | Meaning |
+|---|---|
+| `-DryRun` | Print every planned action and change nothing (read-only probes; no admin needed). |
+| `-Simulate` | Synthetic robot + USB data so the whole workflow runs without hardware; tasks are still registered for real unless combined with `-DryRun`. |
+| `-Uninstall` | Remove both scheduled tasks; logs and folders are left alone. |
+| `-Force` | Re-register both tasks even when they are already configured. |
+| `-VendorProductId`, `-SerialNumber` | Configure the stick without the insert prompt (e.g. `-VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'`). |
+| `-LocalLogRoot`, `-StickFolder`, `-Hours`, `-RepeatMinutes`, `-PythonExe`, `-RunAsUser` | Passed through to the two tasks (defaults match the sections below). |
+
+Offline preview on any machine (no stick, no robot, no changes):
+
+```powershell
+.\scripts\install-all.ps1 -DryRun -Simulate
+```
+
+When passing arguments through `install-pit-laptop.cmd`, use double quotes
+(`-VendorProductId "VID_0781&PID_5583"`); in a PowerShell prompt single quotes work too.
+The two parts are still documented step by step below if you want to see, or redo, one of
+them by hand.
+
+---
+
 ## Part 1 — Automatic robot log pull
 
 The robot pull setup lives in [`docs/RobotLogPull.md`](docs/RobotLogPull.md). Short version:
@@ -64,7 +126,9 @@ It uses Windows' own plumbing — no third-party software, no service, no tray i
 
 ```
 README.md
+install-pit-laptop.cmd           # double-click wrapper: UAC elevation -> scripts\install-all.ps1
 scripts/
+  install-all.ps1               # one-shot guided installer for both parts
   usb-log-sync.ps1              # the worker: match stick -> sync logs both ways -> eject
   install-usb-log-sync-task.ps1 # registers the UsbLogSync task (optional, one-shot)
   pull_robot_logs.py            # robot log pull worker (see docs/RobotLogPull.md)
