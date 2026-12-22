@@ -1,4 +1,4 @@
-#requires -Version 5.1
+﻿#requires -Version 5.1
 <#
 .SYNOPSIS
     Syncs log files between this computer and a specific USB stick when it is
@@ -80,6 +80,15 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
+# Shared helpers (disk matching, mount detection, native command wrapper, ...) live in
+# one library so this worker and the installer stay in sync.
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$commonPath = Join-Path $scriptDir 'lib\PitCommon.ps1'
+if (-not (Test-Path -LiteralPath $commonPath -PathType Leaf)) {
+    throw "Shared library not found at '$commonPath' - the repo is incomplete."
+}
+. $commonPath
+
 # The log file types this stick is used to shuttle around: AdvantageKit (.wpilog) and
 # Phoenix (.hoot). Anything else on the stick or in the local folder is ignored.
 $script:LogExtensions = @('.wpilog', '.hoot')
@@ -100,6 +109,7 @@ function Write-Log {
         if ($dir -and -not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
+        Limit-LogFileSize -Path $LogPath
         Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
     }
     catch {
@@ -123,142 +133,6 @@ function Write-LogOnce {
     Write-Log -Message $Message -Level $Level
 }
 
-function Normalize-Serial {
-    param([string]$Value)
-    if ($null -eq $Value) { return '' }
-    # WMI pads serials with spaces sometimes; some vendors embed spaces.
-    return ($Value -replace '\s', '').ToUpperInvariant()
-}
-
-function Get-DiskParentId {
-    <#
-        Best effort: returns the parent device instance ID of a disk, e.g.
-        'USB\VID_0781&PID_5583\4C530001234567890' for a USB stick. The USB
-        VID_xxxx&PID_xxxx fragment lives on that parent node, not on the disk's own
-        instance ID (which looks like USBSTOR\DISK&VEN_...\...).
-        Returns '' when PnP cannot tell us.
-    #>
-    param([string]$InstanceId)
-
-    if (-not (Get-Command -Name Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return '' }
-    try {
-        $parent = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop
-        if ($parent -and $parent.Data) { return [string]$parent.Data }
-    }
-    catch {
-        # No such property or the device vanished mid-query.
-    }
-    return ''
-}
-
-function Get-UsbDiskInfo {
-    <#
-        Returns every disk Windows currently sees on a USB interface, with the
-        identifiers needed to recognise our stick. Win32_DiskDrive exposes the
-        instance ID ("USBSTOR\DISK&VEN_...\SERIAL") and the serial separately;
-        the parent device ID is where the USB VID_xxxx&PID_xxxx fragment lives.
-    #>
-    Get-CimInstance -ClassName Win32_DiskDrive -Filter "InterfaceType = 'USB'" |
-        ForEach-Object {
-            [pscustomobject]@{
-                DiskIndex      = [int]$_.Index
-                Model          = [string]$_.Model
-                PnpDeviceId    = [string]$_.PNPDEVICEID
-                ParentDeviceId = Get-DiskParentId -InstanceId ([string]$_.PNPDEVICEID)
-                SerialNumber   = [string]$_.SerialNumber
-                SizeBytes      = [int64]$_.Size
-            }
-        }
-}
-
-function Test-DiskMatches {
-    param(
-        [pscustomobject]$Disk,
-        [string]$VidPid,
-        [string]$Serial
-    )
-    # Match against both the disk instance ID (USBSTOR\DISK&VEN_...&PROD_...\serial) and
-    # the parent USB device ID (USB\VID_xxxx&PID_xxxx\serial), so either the VID/PID form
-    # shown in Device Manager's "Hardware Ids" or the VEN_/PROD_ form from Win32_DiskDrive
-    # works.
-    $targets = @($Disk.PnpDeviceId, $Disk.ParentDeviceId) | Where-Object { $_ }
-    $matched = $false
-    foreach ($target in $targets) {
-        if ($target -match [regex]::Escape($VidPid)) { $matched = $true; break }
-    }
-    if (-not $matched) { return $false }
-    if ($Serial) {
-        $want = Normalize-Serial $Serial
-        $have = Normalize-Serial $Disk.SerialNumber
-        # Serial is also embedded in the instance ID for USBSTOR devices; check that
-        # too because Win32_DiskDrive.SerialNumber is empty for some bridges. Compare
-        # against the normalized form (spaces stripped, upper-cased) here as well - WMI
-        # pads serials with spaces, and a raw-space serial would never match the
-        # instance ID. A trailing '&0'-style instance suffix is tolerated.
-        if ($have -ne $want) {
-            $pnpNormalized = ($Disk.PnpDeviceId -replace '\s', '').ToUpperInvariant()
-            if ($pnpNormalized -notmatch ('\\' + [regex]::Escape($want) + '($|\\|&)')) {
-                return $false
-            }
-        }
-    }
-    return $true
-}
-
-function Get-DriveLetterForDisk {
-    <#
-        Maps a disk number to the drive letter of its first mounted partition.
-        Returns $null while the volume is not mounted yet (a normal state right
-        after a hotplug event).
-    #>
-    param([int]$DiskIndex)
-
-    $partition = Get-Partition -DiskNumber $DiskIndex -ErrorAction SilentlyContinue |
-        Where-Object { $_.DriveLetter -and $_.DriveLetter -ne [char]0 } |
-        Select-Object -First 1
-    if ($partition) { return [string]$partition.DriveLetter }
-
-    # Fallback for systems where the Storage module misbehaves (e.g. old WinPE/Win10 builds).
-    try {
-        $logical = Get-CimInstance -ClassName Win32_DiskDrive -Filter "Index = $DiskIndex" |
-            Get-CimAssociatedInstance -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue |
-            Get-CimAssociatedInstance -ResultClassName Win32_LogicalDisk -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($logical -and $logical.DeviceID) {
-            return ([string]$logical.DeviceID).TrimEnd(':')
-        }
-    }
-    catch {
-        # Ignore: caller treats $null as "not ready yet".
-    }
-    return $null
-}
-
-function Get-DiskArrivalTime {
-    <#
-        Best effort: asks PnP when this disk instance last arrived. Returns $null when
-        neither the property nor the cmdlet is available (older Windows builds), in
-        which case the caller proceeds without the arrival-time check.
-    #>
-    param([pscustomobject]$Disk)
-
-    if (-not (Get-Command -Name Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return $null }
-    try {
-        $property = Get-PnpDeviceProperty -InstanceId $Disk.PnpDeviceId `
-            -KeyName 'DEVPKEY_Device_LastArrivalDate' -ErrorAction Stop
-        if ($null -eq $property -or $null -eq $property.Data) { return $null }
-        $data = $property.Data
-        if ($data -is [datetime]) { return $data }
-        if ($data -is [uint64] -or $data -is [int64]) {
-            return [datetime]::FromFileTimeUtc([int64]$data).ToLocalTime()
-        }
-    }
-    catch {
-        # No such property, or the device vanished mid-query: treat as unknown.
-    }
-    return $null
-}
-
 function Get-ReadyUsbVolume {
     <#
         Polls until a matching disk has a mounted, readable filesystem, or the
@@ -275,8 +149,8 @@ function Get-ReadyUsbVolume {
     $systemDrive = $env:SystemDrive.TrimEnd(':')
 
     do {
-        $disks = @(Get-UsbDiskInfo | Where-Object {
-            Test-DiskMatches -Disk $_ -VidPid $VidPid -Serial $Serial
+        $disks = @(Get-UsbDisks | Where-Object {
+            Test-UsbDiskMatches -Disk $_ -VidPid $VidPid -Serial $Serial
         })
 
         $plausible = $false
@@ -309,7 +183,7 @@ function Get-ReadyUsbVolume {
                 continue
             }
 
-            $volume = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue
+            $volume = Get-MountedVolume -DriveLetter $letter
             if (-not $volume) { continue }
             if (-not $volume.FileSystem -or $volume.FileSystem -eq 'RAW') {
                 Write-LogOnce -Key "raw:$letter" -Level 'WARN' `
@@ -602,8 +476,8 @@ function Dismount-UsbDrive {
     Write-Log "Drive $drive is still mounted after $TimeoutSeconds s; trying mountvol /p." 'WARN'
 
     try {
-        $output = & mountvol.exe $drive /p 2>&1
-        Write-Log "mountvol output: $($output -join ' | ')"
+        $mountResult = Invoke-Native -FilePath 'mountvol.exe' -ArgumentList @($drive, '/p') -CaptureOutput
+        Write-Log "mountvol output (exit $($mountResult.ExitCode)): $($mountResult.Output.Trim())"
     }
     catch {
         Write-Log "mountvol /p failed: $($_.Exception.Message)" 'ERROR'

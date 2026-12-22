@@ -11,10 +11,13 @@
          capability if it is missing), repo scripts.
       2. Shared log folder (default C:\RobotLogs).
       3. Robot log pull: tests non-interactive SSH to lvuser@10.3.60.2. If that is
-         not set up yet, pauses so you can tether the robot, generates an SSH key if
-         needed, seeds known_hosts, appends the public key to the roboRIO's
+         not set up yet, pauses so you can tether the robot, finds an existing
+         unprotected SSH key or creates a dedicated ~/.ssh/pit_laptop_ed25519 key,
+         seeds known_hosts (offering to replace a stale host key after a roboRIO
+         re-image), appends the public key to the roboRIO's
          /home/lvuser/.ssh/authorized_keys (one interactive ssh call, which may ask
-         for the lvuser password), then re-tests.
+         for the lvuser password), then re-tests. When a dedicated key is used its
+         path is pinned in the PullRobotLogs task (-IdentityFile).
       4. USB log sharing: reuses the stick already configured in the UsbLogSync
          task, or uses -VendorProductId / -SerialNumber, or prompts "insert the USB
          stick now" and reads its VID/PID and serial from PnP.
@@ -45,26 +48,26 @@
     Lookback window, in hours, for the robot pull task (default 48).
 
 .PARAMETER RepeatMinutes
-    Repeat interval for the robot pull's logon trigger, in minutes (default 2).
+    Repeat interval for the robot pull's logon trigger, in minutes (default 5).
 
 .PARAMETER PythonExe
     Python 3 interpreter to pin in the task. Auto-detected when empty.
 
 .PARAMETER RunAsUser
-    Account both scheduled tasks run as (default: the current user). Use 'SYSTEM'
-    only if the laptop must work with nobody logged on - USB eject then falls back
-    to mountvol.
+    Account both scheduled tasks run as (default: the current user). Must be the
+    logged-on interactive user: the robot pull needs that user's SSH key and
+    known_hosts, and the USB Shell eject verb needs an interactive desktop. 'SYSTEM'
+    is rejected here - register UsbLogSync as SYSTEM separately with
+    install-usb-log-sync-task.ps1 if it must work with nobody logged on.
 
 .PARAMETER Force
     Re-register both tasks even when their configuration is already correct.
 
 .PARAMETER DryRun
-    Print planned actions and make no changes (read-only probes only). Does not
-    need administrator rights. Combine with -Simulate for a fully offline preview.
-
-.PARAMETER Simulate
-    Use synthetic robot and USB data so the whole workflow can be exercised without
-    hardware. Tasks are still registered for real unless -DryRun is also given.
+    Print planned actions and make no changes (read-only probes only, never
+    prompts). Does not need administrator rights. A missing Python or OpenSSH is
+    reported as a plan line instead of stopping the preview, and the USB stick is
+    not prompted for: an unknown stick is reported as "would prompt".
 
 .PARAMETER Uninstall
     Remove both scheduled tasks and exit. Logs and log folders are left alone.
@@ -76,14 +79,13 @@
     .\scripts\install-all.ps1 -VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'
 
 .EXAMPLE
-    .\scripts\install-all.ps1 -DryRun -Simulate
+    .\scripts\install-all.ps1 -DryRun
 
 .EXAMPLE
     .\scripts\install-all.ps1 -Uninstall
 
 .NOTES
-    Requires administrator rights except with -DryRun (and -Simulate without
-    -DryRun still registers tasks, so it needs admin too). The interactive SSH step
+    Requires administrator rights except with -DryRun. The interactive SSH step
     needs a normal console window, which install-pit-laptop.cmd provides.
 #>
 [CmdletBinding()]
@@ -105,7 +107,7 @@ param(
     [double]$Hours = 48,
 
     # Robot log pull logon-trigger repeat interval in minutes.
-    [int]$RepeatMinutes = 2,
+    [int]$RepeatMinutes = 5,
 
     # Python 3 interpreter to pin in the task. Auto-detected when empty.
     [string]$PythonExe = '',
@@ -115,7 +117,6 @@ param(
 
     [switch]$Force,
     [switch]$DryRun,
-    [switch]$Simulate,
     [switch]$Uninstall
 )
 
@@ -133,6 +134,14 @@ $robotTarget = 'lvuser@10.3.60.2'
 $robotAddress = '10.3.60.2'
 $usbLogPath = "$env:ProgramData\UsbLogSync\usb-log-sync.log"
 $pullLogPath = "$env:ProgramData\RobotLogPull\robot-log-pull.log"
+
+# Shared helpers (Invoke-Native, Get-UsbDisks, Get-DriveLetterForDisk, ... live in
+# scripts/lib/PitCommon.ps1 and are also used by the worker scripts).
+$commonLibPath = Join-Path $script:ScriptDir 'lib\PitCommon.ps1'
+if (-not (Test-Path -LiteralPath $commonLibPath -PathType Leaf)) {
+    throw "Shared helper library not found: $commonLibPath (the repo is incomplete - re-clone it)."
+}
+. $commonLibPath
 $usbWorkerPath = Join-Path $script:ScriptDir 'usb-log-sync.ps1'
 $pullWrapperPath = Join-Path $script:ScriptDir 'pull-robot-logs.ps1'
 $usbHelperPath = Join-Path $script:ScriptDir 'install-usb-log-sync-task.ps1'
@@ -209,40 +218,6 @@ function Test-IsAdmin {
     }
 }
 
-function Invoke-Native {
-    <#
-        Runs a native command with stderr merged into the captured output. The caller's
-        $ErrorActionPreference is temporarily relaxed so a command that writes to stderr
-        does not become a terminating NativeCommandError.
-    #>
-    param(
-        [string]$FilePath,
-        [string[]]$ArgumentList = @(),
-        [switch]$CaptureOutput
-    )
-    $previous = $ErrorActionPreference
-    $ErrorActionPreference = 'Continue'
-    $output = ''
-    $code = 1
-    try {
-        if ($CaptureOutput) {
-            $output = (& $FilePath @ArgumentList 2>&1 | Out-String)
-        }
-        else {
-            & $FilePath @ArgumentList 2>&1 | Out-Null
-        }
-        if ($null -ne $LASTEXITCODE) { $code = $LASTEXITCODE }
-    }
-    catch {
-        $output = $_.Exception.Message
-        $code = 1
-    }
-    finally {
-        $ErrorActionPreference = $previous
-    }
-    return [pscustomobject]@{ ExitCode = $code; Output = $output }
-}
-
 function Invoke-ChildPowerShell {
     <#
         Runs a script in a fresh powershell.exe process (the same way Task Scheduler does)
@@ -256,64 +231,6 @@ function Invoke-ChildPowerShell {
     return Invoke-Native -FilePath 'powershell.exe' `
         -ArgumentList (@('-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', $ScriptPath) + $Arguments) `
         -CaptureOutput
-}
-
-# ---- Python detection --------------------------------------------------------
-function Resolve-PythonInterpreter {
-    param([string]$Requested)
-
-    if ($Requested) {
-        $cmd = Get-Command $Requested -ErrorAction SilentlyContinue
-        if (-not $cmd) { return $null }
-        return [pscustomobject]@{ Exe = $cmd.Source; Prefix = @() }
-    }
-
-    # Microsoft Store app-execution aliases live in ...\Microsoft\WindowsApps\ and fail
-    # when no real Python is installed. Skip them so the 'py' launcher is tried instead.
-    $storeAliasPattern = '\\Microsoft\\WindowsApps\\'
-    foreach ($candidate in @('python', 'python3')) {
-        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
-        if (-not $cmd) { continue }
-        if ($cmd.Source -match $storeAliasPattern) { continue }
-        return [pscustomobject]@{ Exe = $cmd.Source; Prefix = @() }
-    }
-
-    $launcher = Get-Command 'py' -ErrorAction SilentlyContinue
-    if ($launcher) { return [pscustomobject]@{ Exe = $launcher.Source; Prefix = @('-3') } }
-
-    return $null
-}
-
-function Test-PythonIs3 {
-    param([pscustomobject]$Interpreter)
-    $pyArgs = @()
-    $pyArgs += @($Interpreter.Prefix)
-    $pyArgs += @('-c', 'import sys; print(sys.version_info[0])')
-    $res = Invoke-Native -FilePath $Interpreter.Exe -ArgumentList $pyArgs -CaptureOutput
-    if ($res.ExitCode -ne 0) { return $false }
-    $lines = @($res.Output -split "`r?`n" | Where-Object { $_.Trim() })
-    if ($lines.Count -eq 0) { return $false }
-    return ($lines[$lines.Count - 1].Trim() -eq '3')
-}
-
-function Get-PythonExePath {
-    <#
-        Returns the absolute python.exe path, resolving the 'py' launcher via '-3'.
-        Pinning an absolute path in the scheduled task avoids the launcher on run.
-    #>
-    param([pscustomobject]$Interpreter)
-    $exe = $Interpreter.Exe
-    if ($Interpreter.Prefix.Count -gt 0) {
-        $pyArgs = @()
-        $pyArgs += @($Interpreter.Prefix)
-        $pyArgs += @('-c', 'import sys; print(sys.executable)')
-        $res = Invoke-Native -FilePath $Interpreter.Exe -ArgumentList $pyArgs -CaptureOutput
-        if ($res.ExitCode -eq 0) {
-            $line = @($res.Output -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
-            if ($line) { $exe = $line.Trim() }
-        }
-    }
-    return $exe
 }
 
 # ---- OpenSSH client detection ------------------------------------------------
@@ -372,20 +289,63 @@ function Test-RobotReachable {
     }
 }
 
+function Get-RobotSshProbe {
+    <#
+        Runs `ssh -o BatchMode=yes <target> true` and returns an object with Ok, Output
+        (stderr merged into stdout) and HostKeyFailed. HostKeyFailed marks the case where
+        ssh refused because known_hosts is out of date ("Host key verification failed" /
+        "REMOTE HOST IDENTIFICATION HAS CHANGED") - typical after a roboRIO re-image - so
+        the caller can offer to forget the stale entry instead of looping forever.
+    #>
+    param([string]$SshExe, [string]$Target, [string]$IdentityFile = '')
+    if (-not $SshExe) { return [pscustomobject]@{ Ok = $false; Output = ''; HostKeyFailed = $false } }
+    if (-not (Test-RobotReachable -Address $robotAddress)) {
+        return [pscustomobject]@{ Ok = $false; Output = ''; HostKeyFailed = $false }
+    }
+    $sshArgs = @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3')
+    if ($IdentityFile) {
+        $sshArgs += @('-o', 'IdentitiesOnly=yes', '-i', $IdentityFile)
+    }
+    $sshArgs += @($Target, 'true')
+    $res = Invoke-Native -FilePath $SshExe -ArgumentList $sshArgs -CaptureOutput
+    $text = [string]$res.Output
+    $hostKeyFailed = ($res.ExitCode -ne 0) -and (
+        $text -match 'Host key verification failed' -or
+        $text -match 'REMOTE HOST IDENTIFICATION HAS CHANGED' -or
+        $text -match 'No matching host key' -or
+        $text -match 'Host key for .* has changed'
+    )
+    return [pscustomobject]@{ Ok = ($res.ExitCode -eq 0); Output = $text.Trim(); HostKeyFailed = $hostKeyFailed }
+}
+
 function Test-RobotSshReady {
-    param([string]$SshExe, [string]$Target)
-    if (-not $SshExe) { return $false }
-    if (-not (Test-RobotReachable -Address $robotAddress)) { return $false }
-    $res = Invoke-Native -FilePath $SshExe `
-        -ArgumentList @('-o', 'BatchMode=yes', '-o', 'ConnectTimeout=3', $Target, 'true') `
-        -CaptureOutput
+    param([string]$SshExe, [string]$Target, [string]$IdentityFile = '')
+    return (Get-RobotSshProbe -SshExe $SshExe -Target $Target -IdentityFile $IdentityFile).Ok
+}
+
+function Test-SshKeyUnprotected {
+    <#
+        True when ssh-keygen can read the private key with an empty passphrase, i.e. the
+        scheduled task can use it without a prompt. Returns $true when ssh-keygen is not
+        available (cannot tell - trust the key).
+    #>
+    param([string]$KeygenExe, [string]$PrivateKeyPath)
+    $keygen = if ($KeygenExe) { $KeygenExe } else { 'ssh-keygen' }
+    if (-not (Get-Command $keygen -ErrorAction SilentlyContinue)) { return $true }
+    $res = Invoke-Native -FilePath $keygen -ArgumentList @('-y', '-P', '""', '-f', $PrivateKeyPath) -CaptureOutput
     return ($res.ExitCode -eq 0)
 }
 
 function Get-SshKeyPair {
     <#
-        Returns the user's existing key pair (id_ed25519 or id_rsa), or creates an
-        ed25519 pair with an empty passphrase so the scheduled task can use it.
+        Returns an unprotected key pair the scheduled task can use without a prompt:
+          1. an existing ~/.ssh/id_ed25519 or ~/.ssh/id_rsa whose private key has no
+             passphrase (ssh's default identity, so IdentityFile = '' and no -i needed);
+          2. else the dedicated ~/.ssh/pit_laptop_ed25519, created with an empty
+             passphrase if needed (IdentityFile = its path; the task pins it with
+             -IdentityFile and ssh/scp are called with '-i').
+        A default key that is passphrase-protected is skipped: ssh would prompt for the
+        passphrase and hang the unattended task.
     #>
     param([string]$KeygenExe = 'ssh-keygen')
 
@@ -393,26 +353,52 @@ function Get-SshKeyPair {
     foreach ($name in @('id_ed25519', 'id_rsa')) {
         $private = Join-Path $sshDir $name
         $public = "$private.pub"
-        if ((Test-Path -LiteralPath $private) -and (Test-Path -LiteralPath $public)) {
-            return [pscustomobject]@{ Private = $private; Public = $public }
+        if (-not ((Test-Path -LiteralPath $private) -and (Test-Path -LiteralPath $public))) { continue }
+        if (Test-SshKeyUnprotected -KeygenExe $KeygenExe -PrivateKeyPath $private) {
+            return [pscustomobject]@{ Private = $private; Public = $public; IdentityFile = '' }
         }
     }
 
     if (-not (Test-Path -LiteralPath $sshDir)) {
         New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
     }
-    $keyPath = Join-Path $sshDir 'id_ed25519'
+    $keyPath = Join-Path $sshDir 'pit_laptop_ed25519'
+    $publicPath = "$keyPath.pub"
+    if ((Test-Path -LiteralPath $keyPath) -and (Test-Path -LiteralPath $publicPath)) {
+        if (Test-SshKeyUnprotected -KeygenExe $KeygenExe -PrivateKeyPath $keyPath) {
+            return [pscustomobject]@{ Private = $keyPath; Public = $publicPath; IdentityFile = $keyPath }
+        }
+        throw "$keyPath exists but is passphrase-protected; the scheduled task cannot use it. Remove it (and $publicPath) and re-run, or delete its passphrase with ssh-keygen -p -f '$keyPath'."
+    }
     if (Test-Path -LiteralPath $keyPath) {
-        throw "$keyPath exists but $keyPath.pub is missing. Restore the .pub file (ssh-keygen -y -f '$keyPath') or remove the key, then re-run."
+        throw "$keyPath exists but $publicPath is missing. Restore the .pub file (ssh-keygen -y -f '$keyPath') or remove the key, then re-run."
     }
     # -N '""' is the PowerShell 5.1 workaround for passing an empty passphrase.
     $res = Invoke-Native -FilePath $KeygenExe `
         -ArgumentList @('-t', 'ed25519', '-N', '""', '-C', 'pit-laptop', '-f', $keyPath) `
         -CaptureOutput
-    if (-not (Test-Path -LiteralPath $keyPath) -or -not (Test-Path -LiteralPath "$keyPath.pub")) {
+    if (-not (Test-Path -LiteralPath $keyPath) -or -not (Test-Path -LiteralPath $publicPath)) {
         throw "ssh-keygen failed (exit $($res.ExitCode)): $($res.Output.Trim())"
     }
-    return [pscustomobject]@{ Private = $keyPath; Public = "$keyPath.pub" }
+    return [pscustomobject]@{ Private = $keyPath; Public = $publicPath; IdentityFile = $keyPath }
+}
+
+function Test-KnownHostEntry {
+    <#
+        Exact host match in known_hosts (a host list may be comma-separated; hashed
+        entries never match, which is fine: the caller then just records the key again).
+    #>
+    param([string]$KnownHostsPath, [string]$Address)
+    if (-not (Test-Path -LiteralPath $KnownHostsPath)) { return $false }
+    foreach ($line in @(Get-Content -LiteralPath $KnownHostsPath -ErrorAction SilentlyContinue)) {
+        $trimmed = ([string]$line).Trim()
+        if (-not $trimmed -or $trimmed.StartsWith('#')) { continue }
+        $first = ($trimmed -split '\s+', 2)[0]
+        foreach ($hostName in ($first -split ',')) {
+            if ($hostName -ieq $Address) { return $true }
+        }
+    }
+    return $false
 }
 
 function Add-KnownHostKey {
@@ -424,37 +410,86 @@ function Add-KnownHostKey {
         New-Item -ItemType Directory -Path $sshDir -Force | Out-Null
     }
     $knownHosts = Join-Path $sshDir 'known_hosts'
-    if ((Test-Path -LiteralPath $knownHosts) -and (Select-String -LiteralPath $knownHosts -SimpleMatch $Address -Quiet)) {
+    if (Test-KnownHostEntry -KnownHostsPath $knownHosts -Address $Address) {
         return $true
     }
 
     $res = Invoke-Native -FilePath $SshKeyscanExe -ArgumentList @($Address) -CaptureOutput
     if ($res.ExitCode -ne 0) { return $false }
-    # Keep real key lines only: merged stderr from Invoke-Native renders as ErrorRecord text,
-    # which must never end up in known_hosts.
-    $lines = @($res.Output -split "`r?`n" | Where-Object { $_ -match '^\S+\s+(ssh-|ecdsa-|sk-)' })
+    # Keep real key lines for this address only: merged stderr from Invoke-Native renders as
+    # ErrorRecord text, which must never end up in known_hosts.
+    $addressPattern = '^' + [regex]::Escape($Address) + '\s'
+    $lines = @($res.Output -split "`r?`n" | Where-Object { $_ -match '^\S+\s+(ssh-|ecdsa-|sk-)' -and $_ -match $addressPattern })
     if ($lines.Count -eq 0) { return $false }
     Add-Content -LiteralPath $knownHosts -Value $lines -Encoding ASCII
     return $true
 }
 
+function Remove-KnownHostEntry {
+    <#
+        Forgets the robot's known_hosts entry after its host key changed (roboRIO
+        re-image). Uses ssh-keygen -R (which also keeps a .old backup), and falls back
+        to filtering the file directly when ssh-keygen is unavailable.
+    #>
+    param([string]$KeygenExe, [string]$Address)
+
+    $sshDir = Join-Path $env:USERPROFILE '.ssh'
+    $knownHosts = Join-Path $sshDir 'known_hosts'
+    if (-not (Test-Path -LiteralPath $knownHosts)) { return $true }
+
+    $keygen = if ($KeygenExe) { $KeygenExe } else { 'ssh-keygen' }
+    $removed = $false
+    if (Get-Command $keygen -ErrorAction SilentlyContinue) {
+        $res = Invoke-Native -FilePath $keygen -ArgumentList @('-R', $Address) -CaptureOutput
+        if ($res.ExitCode -eq 0) { $removed = $true }
+    }
+    if (-not $removed) {
+        try {
+            $kept = @(Get-Content -LiteralPath $knownHosts -ErrorAction Stop | Where-Object {
+                $trimmed = ([string]$_).Trim()
+                if (-not $trimmed -or $trimmed.StartsWith('#')) { return $true }
+                $first = ($trimmed -split '\s+', 2)[0]
+                foreach ($hostName in ($first -split ',')) {
+                    if ($hostName -ieq $Address) { return $false }
+                }
+                return $true
+            })
+            Set-Content -LiteralPath $knownHosts -Value $kept -Encoding ASCII
+            $removed = $true
+        }
+        catch {
+            $removed = $false
+        }
+    }
+    if ($removed) { return (-not (Test-KnownHostEntry -KnownHostsPath $knownHosts -Address $Address)) }
+    return $false
+}
+
 function Install-PublicKeyOnRobot {
     <#
-        One ssh call that appends the public key to the roboRIO's authorized_keys. The
-        public key goes in on stdin; if ssh needs a password it prompts on the console,
-        so this call must not redirect stdout/stderr.
+        One ssh call that appends the public key to the roboRIO's authorized_keys, unless
+        the same key is already there (grep -qxF), so retries do not duplicate lines.
+        The public key goes in on stdin; if ssh needs a password it prompts on the
+        console, so this call must not redirect stdout/stderr.
+        StrictHostKeyChecking=accept-new means a missing known_hosts entry cannot turn
+        into a stdin prompt that would eat the piped key.
     #>
-    param([string]$SshExe, [string]$Target, [string]$PublicKeyPath)
+    param([string]$SshExe, [string]$Target, [string]$PublicKeyPath, [string]$IdentityFile = '')
 
     $pub = (Get-Content -LiteralPath $PublicKeyPath -Raw).Trim()
     if (-not $pub) { return $false }
 
-    $remote = 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && cat >> ~/.ssh/authorized_keys && chmod 600 ~/.ssh/authorized_keys'
+    $remote = 'mkdir -p ~/.ssh && chmod 700 ~/.ssh && KEY=$(cat) && (grep -qxF -- "$KEY" ~/.ssh/authorized_keys 2>/dev/null || printf ''%s\n'' "$KEY" >> ~/.ssh/authorized_keys) && chmod 600 ~/.ssh/authorized_keys'
+    $sshArgs = @('-o', 'ConnectTimeout=10', '-o', 'StrictHostKeyChecking=accept-new')
+    if ($IdentityFile) {
+        $sshArgs += @('-o', 'IdentitiesOnly=yes', '-i', $IdentityFile)
+    }
+    $sshArgs += @($Target, $remote)
     $previous = $ErrorActionPreference
     $ErrorActionPreference = 'Continue'
     $code = 1
     try {
-        $pub | & $SshExe -o ConnectTimeout=10 $Target $remote
+        $pub | & $SshExe @sshArgs
         if ($null -ne $LASTEXITCODE) { $code = $LASTEXITCODE }
     }
     catch {
@@ -468,14 +503,17 @@ function Install-PublicKeyOnRobot {
 
 function Invoke-RobotSshSetup {
     <#
-        Ensures non-interactive SSH to the robot works. Returns 'ok', 'skipped' or
-        'failed'. The interactive pause is the only step that may ask for a password.
+        Ensures non-interactive SSH to the robot works. Returns an object with Status
+        ('ok', 'skipped' or 'failed') and IdentityFile ('' for ssh's default identity,
+        otherwise the dedicated private key path to pin in the task). The interactive
+        pause is the only step that may ask for a password.
     #>
     param([pscustomobject]$Ssh)
 
-    if (Test-RobotSshReady -SshExe $Ssh.Ssh -Target $robotTarget) {
+    $probe = Get-RobotSshProbe -SshExe $Ssh.Ssh -Target $robotTarget
+    if ($probe.Ok) {
         Write-Ok "Non-interactive SSH to $robotTarget already works."
-        return 'ok'
+        return [pscustomobject]@{ Status = 'ok'; IdentityFile = '' }
     }
 
     Write-Info "Non-interactive SSH to $robotTarget is not set up yet."
@@ -491,13 +529,30 @@ function Invoke-RobotSshSetup {
     }
     catch {
         Write-Fail "Could not create or find an SSH key: $($_.Exception.Message)"
-        return 'failed'
+        return [pscustomobject]@{ Status = 'failed'; IdentityFile = '' }
     }
-    Write-Info "Local SSH key: $($keyPair.Private)"
+    $identityFile = [string]$keyPair.IdentityFile
+    if ($identityFile) {
+        Write-Info "Local SSH key: $($keyPair.Private) (dedicated key; pinned in the task with -IdentityFile)"
+        $keyProbe = Get-RobotSshProbe -SshExe $Ssh.Ssh -Target $robotTarget -IdentityFile $identityFile
+        if ($keyProbe.Ok) {
+            Write-Ok "Non-interactive SSH to $robotTarget already works with $($keyPair.Private)."
+            return [pscustomobject]@{ Status = 'ok'; IdentityFile = $identityFile }
+        }
+        $probe = $keyProbe
+    }
+    else {
+        Write-Info "Local SSH key: $($keyPair.Private)"
+    }
+
+    if ($probe.HostKeyFailed) {
+        Write-Warn "ssh rejected the robot's host key: the roboRIO's key changed (typical after a re-image) or known_hosts is out of date."
+        Write-Warn "ssh said: $($probe.Output)"
+    }
 
     while ($true) {
         $answer = Read-Host 'Press Enter to install the key now (or type s to skip)'
-        if ($answer -match '^\s*s(kip)?\s*$') { return 'skipped' }
+        if ($answer -match '^\s*s(kip)?\s*$') { return [pscustomobject]@{ Status = 'skipped'; IdentityFile = $identityFile } }
 
         Write-Info "Waiting for the roboRIO at ${robotAddress}:22 (up to 90 s)..."
         $deadline = (Get-Date).AddSeconds(90)
@@ -512,81 +567,52 @@ function Invoke-RobotSshSetup {
         }
         Write-Ok "Robot reachable at ${robotAddress}:22."
 
+        $current = Get-RobotSshProbe -SshExe $Ssh.Ssh -Target $robotTarget -IdentityFile $identityFile
+        if ($current.HostKeyFailed) {
+            Write-Warn "ssh rejects the robot's host key: $($current.Output)"
+            if (Read-YesNo -Prompt "Remove the stale known_hosts entry for $robotAddress and record the robot's current host key?" -Default $true) {
+                $removed = Remove-KnownHostEntry -KeygenExe $Ssh.Keygen -Address $robotAddress
+                if ($removed) { Write-Ok "Removed the old known_hosts entry for $robotAddress." }
+                else { Write-Warn "Could not remove the known_hosts entry for $robotAddress. Remove it by hand with: ssh-keygen -R $robotAddress" }
+            }
+        }
+
         if ($Ssh.Keyscan) {
             $seeded = Add-KnownHostKey -SshKeyscanExe $Ssh.Keyscan -Address $robotAddress
             if ($seeded) { Write-Info "Host key recorded in $(Join-Path $env:USERPROFILE '.ssh\known_hosts')." }
+            else { Write-Info 'Could not pre-record the host key (ssh-keyscan failed); the key install accepts it on first connect.' }
+        }
+        else {
+            Write-Info 'ssh-keyscan not found; the key install accepts the robot host key on first connect.'
         }
 
         Write-Host ''
         Write-Host '    Copying your public key to the roboRIO.'
         Write-Host '    If ssh asks for a password, type the lvuser password (a default roboRIO image has none - just press Enter).'
         Write-Host ''
-        $copied = Install-PublicKeyOnRobot -SshExe $Ssh.Ssh -Target $robotTarget -PublicKeyPath $keyPair.Public
+        $copied = Install-PublicKeyOnRobot -SshExe $Ssh.Ssh -Target $robotTarget -PublicKeyPath $keyPair.Public -IdentityFile $identityFile
         Write-Host ''
 
-        if (Test-RobotSshReady -SshExe $Ssh.Ssh -Target $robotTarget) {
+        $probe = Get-RobotSshProbe -SshExe $Ssh.Ssh -Target $robotTarget -IdentityFile $identityFile
+        if ($probe.Ok) {
             Write-Ok "Non-interactive SSH to $robotTarget now works."
-            return 'ok'
+            return [pscustomobject]@{ Status = 'ok'; IdentityFile = $identityFile }
         }
-        if (-not $copied) { Write-Warn 'Copying the public key to the roboRIO failed.' }
-        else { Write-Warn 'The key was copied but passwordless login still does not work.' }
-        if (-not (Read-YesNo -Prompt 'Try the SSH key setup again?' -Default $true)) { return 'failed' }
+        if ($probe.HostKeyFailed) {
+            Write-Warn "ssh still rejects the robot's host key: $($probe.Output)"
+        }
+        elseif (-not $probe.Output) {
+            Write-Warn 'The robot did not answer when SSH was re-tested; check the Ethernet tether.'
+        }
+        elseif (-not $copied) { Write-Warn "Copying the public key to the roboRIO failed. ssh said: $($probe.Output)" }
+        else { Write-Warn "The key was copied but passwordless login still does not work. ssh said: $($probe.Output)" }
+        if (-not (Read-YesNo -Prompt 'Try the SSH key setup again?' -Default $true)) {
+            return [pscustomobject]@{ Status = 'failed'; IdentityFile = $identityFile }
+        }
     }
 }
 
 # ---- USB disk helpers --------------------------------------------------------
-function Normalize-SerialValue {
-    param([string]$Value)
-    if ($null -eq $Value) { return '' }
-    return ($Value -replace '\s', '').ToUpperInvariant()
-}
-
-function Get-DiskParentId {
-    param([string]$InstanceId)
-    if (-not (Get-Command -Name Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return '' }
-    try {
-        $parent = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop
-        if ($parent -and $parent.Data) { return [string]$parent.Data }
-    }
-    catch {
-        # No such property or the device vanished mid-query.
-    }
-    return ''
-}
-
-function Get-UsbDisks {
-    Get-CimInstance -ClassName Win32_DiskDrive -Filter "InterfaceType = 'USB'" |
-        ForEach-Object {
-            [pscustomobject]@{
-                DiskIndex      = [int]$_.Index
-                Model          = [string]$_.Model
-                PnpDeviceId    = [string]$_.PNPDEVICEID
-                ParentDeviceId = Get-DiskParentId -InstanceId ([string]$_.PNPDEVICEID)
-                SerialNumber   = ([string]$_.SerialNumber).Trim()
-                SizeBytes      = [int64]$_.Size
-            }
-        }
-}
-
-function Test-UsbDiskMatches {
-    param([pscustomobject]$Disk, [string]$VidPid, [string]$Serial)
-    $targets = @($Disk.PnpDeviceId, $Disk.ParentDeviceId) | Where-Object { $_ }
-    $matched = $false
-    foreach ($target in $targets) {
-        if ($target -match [regex]::Escape($VidPid)) { $matched = $true; break }
-    }
-    if (-not $matched) { return $false }
-    if ($Serial) {
-        $want = Normalize-SerialValue $Serial
-        $have = Normalize-SerialValue $Disk.SerialNumber
-        if ($have -ne $want) {
-            $pnpNormalized = ($Disk.PnpDeviceId -replace '\s', '').ToUpperInvariant()
-            if ($pnpNormalized -notmatch ('\\' + [regex]::Escape($want) + '($|\\|&)')) { return $false }
-        }
-    }
-    return $true
-}
-
 function Get-MatchingUsbDisks {
     param([string]$VidPid, [string]$Serial)
     return @(Get-UsbDisks | Where-Object { Test-UsbDiskMatches -Disk $_ -VidPid $VidPid -Serial $Serial })
@@ -616,32 +642,6 @@ function Get-StickIdentity {
     }
 }
 
-function Get-DriveLetterForDisk {
-    param([int]$DiskIndex)
-    try {
-        $partition = Get-Partition -DiskNumber $DiskIndex -ErrorAction SilentlyContinue |
-            Where-Object { $_.DriveLetter -and $_.DriveLetter -ne [char]0 } |
-            Select-Object -First 1
-        if ($partition) { return [string]$partition.DriveLetter }
-    }
-    catch {
-        # Storage module unavailable - try the WMI association below.
-    }
-    try {
-        $logical = Get-CimInstance -ClassName Win32_DiskDrive -Filter "Index = $DiskIndex" |
-            Get-CimAssociatedInstance -ResultClassName Win32_DiskPartition -ErrorAction SilentlyContinue |
-            Get-CimAssociatedInstance -ResultClassName Win32_LogicalDisk -ErrorAction SilentlyContinue |
-            Select-Object -First 1
-        if ($logical -and $logical.DeviceID) {
-            return ([string]$logical.DeviceID).TrimEnd(':')
-        }
-    }
-    catch {
-        # Ignore: caller treats $null as "not ready yet".
-    }
-    return $null
-}
-
 function Get-ReadyDriveLetter {
     param([int]$DiskIndex, [int]$TimeoutSeconds = 20)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
@@ -649,8 +649,7 @@ function Get-ReadyDriveLetter {
     do {
         $letter = Get-DriveLetterForDisk -DiskIndex $DiskIndex
         if ($letter -and ($letter -ine $systemDrive)) {
-            $volume = $null
-            try { $volume = Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue } catch { }
+            $volume = Get-MountedVolume -DriveLetter $letter
             if ($volume -and $volume.FileSystem -and $volume.FileSystem -ne 'RAW') { return $letter }
         }
         Start-Sleep -Milliseconds 1000
@@ -786,7 +785,7 @@ function Test-UsbTaskTriggers {
 function Test-PullTaskTriggers {
     <#
         Checks the exported task XML for the network-connected event trigger, the logon
-        trigger and its repetition interval (serialised as an xs:duration, e.g. PT2M or PT1H).
+        trigger and its repetition interval (serialised as an xs:duration, e.g. PT5M or PT1H).
     #>
     param([string]$TaskName, [int]$RepeatMinutes)
     try {
@@ -818,14 +817,16 @@ function Set-ScheduledTaskFromHelper {
         [hashtable]$HelperParameters,
         [string[]]$RequiredArguments = @(),
         [string[]]$ForbiddenArguments = @(),
-        [bool]$AlreadyConfigured = $false
+        [bool]$AlreadyConfigured = $false,
+        [switch]$ForceRegister,
+        [switch]$PlanOnly
     )
 
-    if ($AlreadyConfigured -and -not $Force) {
+    if ($AlreadyConfigured -and -not $ForceRegister) {
         Write-Ok "Scheduled task '$TaskName' is already configured."
         $task = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
         if ($task -and $task.State -eq 'Disabled') {
-            if ($DryRun) {
+            if ($PlanOnly) {
                 Write-Plan "Would re-enable the disabled task '$TaskName'."
             }
             else {
@@ -841,7 +842,7 @@ function Set-ScheduledTaskFromHelper {
     $params['Force'] = $true
     $helperName = Split-Path -Leaf $HelperScript
 
-    if ($DryRun) {
+    if ($PlanOnly) {
         Write-Plan "Would register scheduled task '$TaskName' via $helperName"
         $params['DryRun'] = $true
         $out = & $HelperScript @params 6>&1
@@ -896,13 +897,16 @@ function Invoke-Main {
     Write-Host ("  Repo    : {0}" -f $script:RepoRoot)
     Write-Host ("  Account : {0}" -f $RunAsUser)
     if ($DryRun) { Write-Host '  Mode    : DRY RUN - no changes will be made' -ForegroundColor Yellow }
-    if ($Simulate) { Write-Host '  Mode    : SIMULATE - synthetic robot and USB data' -ForegroundColor Yellow }
     if ($Uninstall) { Write-Host '  Mode    : UNINSTALL' -ForegroundColor Yellow }
 
     if ($Uninstall) {
         Invoke-Uninstall
         if ($script:FailureCount -gt 0) { exit 1 }
         exit 0
+    }
+
+    if ($RunAsUser -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$') {
+        throw "-RunAsUser SYSTEM is not supported by this installer: the robot pull needs the logged-on user's SSH key and known_hosts, and the USB Shell eject verb needs an interactive desktop. Register UsbLogSync as SYSTEM separately with .\scripts\install-usb-log-sync-task.ps1 -RunAsUser SYSTEM -VendorProductId '<vid>'."
     }
 
     if (-not $DryRun -and -not (Test-IsAdmin)) {
@@ -941,6 +945,7 @@ function Invoke-Main {
         'pull-robot-logs.ps1'
         'pull_robot_logs.py'
         'install-pull-robot-logs-task.ps1'
+        'lib\PitCommon.ps1'
     )
     $missing = @()
     foreach ($file in $requiredFiles) {
@@ -965,8 +970,8 @@ function Invoke-Main {
     $pythonExePinned = ''
     $python = Resolve-PythonInterpreter -Requested $PythonExe
     if ($python -and -not (Test-PythonIs3 -Interpreter $python)) {
-        if ($Simulate) {
-            Write-Warn "Python at '$($python.Exe)' is not Python 3 (ignored in -Simulate)."
+        if ($DryRun) {
+            Write-Plan "Python at '$($python.Exe)' is not Python 3 (a real run would stop here)."
             $python = $null
         }
         else {
@@ -977,22 +982,16 @@ function Invoke-Main {
         $pythonExePinned = Get-PythonExePath -Interpreter $python
         Write-Ok "Python 3: $pythonExePinned"
     }
-    elseif ($Simulate) {
-        Write-Ok 'Python 3: simulated (no interpreter found on this machine).'
+    elseif ($DryRun) {
+        Write-Plan 'Python 3 was not found; a real run needs Python 3 (install it or pass -PythonExe with the full path to python.exe).'
     }
     else {
         throw 'Python 3 was not found. Install Python 3, or pass -PythonExe with the full path to python.exe.'
     }
 
     $ssh = Find-OpenSsh
-    $sshSimulated = $false
     if (-not $ssh.Ok) {
-        if ($Simulate) {
-            Write-Warn 'OpenSSH client: not installed (simulated as OK).'
-            $sshSimulated = $true
-            $ssh = [pscustomobject]@{ Ok = $true; OnPath = $true; Ssh = 'ssh.exe'; Scp = 'scp.exe'; Keygen = 'ssh-keygen.exe'; Keyscan = 'ssh-keyscan.exe' }
-        }
-        elseif ($DryRun) {
+        if ($DryRun) {
             Write-Plan 'OpenSSH client is missing; a real run would install the Windows capability OpenSSH.Client.'
         }
         else {
@@ -1014,13 +1013,16 @@ function Invoke-Main {
             }
         }
     }
-    if ($ssh.Ok -and -not $sshSimulated) {
+    if ($ssh.Ok) {
         if ($ssh.OnPath) {
             Write-Ok "OpenSSH client: $($ssh.Ssh)"
         }
         else {
             Write-Warn "OpenSSH client found at $($ssh.Ssh) but 'ssh'/'scp' are not on PATH. The robot pull task needs them on PATH."
         }
+    }
+    elseif ($DryRun) {
+        Write-Warn 'OpenSSH client: not installed. The robot pull task will log an SSH error until it is installed.'
     }
 
     # ---------------------------------------------------------------- [2] folders
@@ -1039,30 +1041,38 @@ function Invoke-Main {
     # ------------------------------------------------------------ [3] robot SSH
     Write-Step 'Robot log pull - SSH key setup'
     $robotSshOk = $false
+    $robotSshPlanned = $false
+    $identityFile = ''
     if ($DryRun) {
-        if ($ssh.Ok -and -not $sshSimulated -and $ssh.OnPath) {
+        $existingPullArgs = Get-TaskActionText -TaskName $pullTaskName
+        $identityFile = Get-TaskArgumentValue -Text $existingPullArgs -Name 'IdentityFile'
+        $sshWorks = $false
+        if ($ssh.Ok -and $ssh.OnPath) {
             if (Test-RobotSshReady -SshExe $ssh.Ssh -Target $robotTarget) {
                 Write-Ok "Non-interactive SSH to $robotTarget already works."
+                $sshWorks = $true
             }
-            else {
-                Write-Plan "Would prompt to tether the robot at $robotAddress and install the SSH key (if needed)."
+            elseif ($identityFile -and (Test-RobotSshReady -SshExe $ssh.Ssh -Target $robotTarget -IdentityFile $identityFile)) {
+                Write-Ok "Non-interactive SSH to $robotTarget already works with $identityFile."
+                $sshWorks = $true
             }
+        }
+        if ($sshWorks) {
+            $robotSshOk = $true
         }
         else {
             Write-Plan "Would prompt to tether the robot at $robotAddress and install the SSH key (if needed)."
+            $robotSshPlanned = $true
         }
-        $robotSshOk = $true
-    }
-    elseif ($Simulate) {
-        Write-Ok "Simulated: skipping SSH key setup (pretending non-interactive SSH to $robotTarget works)."
-        $robotSshOk = $true
     }
     else {
-        $robotStatus = Invoke-RobotSshSetup -Ssh $ssh
-        if ($robotStatus -eq 'ok') {
+        $sshSetup = Invoke-RobotSshSetup -Ssh $ssh
+        if ($sshSetup.Status -eq 'ok') {
             $robotSshOk = $true
+            $identityFile = [string]$sshSetup.IdentityFile
         }
-        elseif ($robotStatus -eq 'skipped') {
+        elseif ($sshSetup.Status -eq 'skipped') {
+            $identityFile = [string]$sshSetup.IdentityFile
             Write-Warn 'SSH key setup skipped - the PullRobotLogs task will keep logging an SSH error until it is set up (see docs/RobotLogPull.md).'
         }
         else {
@@ -1090,24 +1100,6 @@ function Invoke-Main {
         }
         $usbSource = 'command-line arguments'
     }
-    elseif ($Simulate) {
-        $fakeDisk = [pscustomobject]@{
-            DiskIndex      = 2
-            Model          = 'Simulated USB Stick'
-            PnpDeviceId    = 'USBSTOR\DISK&VEN_SIMULATED&PROD_STICK&REV_1.00\SIMULATED0001'
-            ParentDeviceId = 'USB\VID_0781&PID_5583\SIMULATED0001'
-            SerialNumber   = 'SIMULATED0001'
-            SizeBytes      = [int64]16000000000
-        }
-        $fakeId = Get-StickIdentity -Disk $fakeDisk
-        $usbIdentity = [pscustomobject]@{
-            VendorProductId = $fakeId.VendorProductId
-            SerialNumber    = $fakeId.SerialNumber
-            Model           = $fakeDisk.Model
-            DiskIndex       = $fakeDisk.DiskIndex
-        }
-        $usbSource = 'Simulate'
-    }
     else {
         $existingArgs = Get-TaskActionText -TaskName $usbTaskName
         $existingVid = Get-TaskArgumentValue -Text $existingArgs -Name 'VendorProductId'
@@ -1120,42 +1112,41 @@ function Invoke-Main {
             }
             $usbSource = "existing '$usbTaskName' task"
         }
-    }
-
-    if (-not $usbIdentity) {
-        $disk = Find-UsbStick
-        $discovered = Get-StickIdentity -Disk $disk
-        if (-not $discovered.VendorProductId) {
-            throw "Could not read a USB VID/PID from '$($disk.PnpDeviceId)'. Compare the hardware ID in Device Manager (README Step 1) and pass -VendorProductId."
+        elseif (-not $DryRun) {
+            $disk = Find-UsbStick
+            $discovered = Get-StickIdentity -Disk $disk
+            if (-not $discovered.VendorProductId) {
+                throw "Could not read a USB VID/PID from '$($disk.PnpDeviceId)'. Compare the hardware ID in Device Manager (README Step 1) and pass -VendorProductId."
+            }
+            $usbIdentity = [pscustomobject]@{
+                VendorProductId = $discovered.VendorProductId
+                SerialNumber    = $discovered.SerialNumber
+                Model           = $disk.Model
+                DiskIndex       = $disk.DiskIndex
+            }
+            $usbSource = 'USB insertion prompt'
         }
-        $usbIdentity = [pscustomobject]@{
-            VendorProductId = $discovered.VendorProductId
-            SerialNumber    = $discovered.SerialNumber
-            Model           = $disk.Model
-            DiskIndex       = $disk.DiskIndex
+        else {
+            Write-Plan 'No existing UsbLogSync task and no -VendorProductId: a real run would prompt "insert the USB log stick now" and read its VID/PID and serial from PnP.'
         }
-        $usbSource = 'USB insertion prompt'
     }
 
     $serialText = 'any serial (matched by model only)'
-    if ($usbIdentity.SerialNumber) { $serialText = "serial $($usbIdentity.SerialNumber)" }
-    Write-Ok ("USB stick: {0}, {1} [{2}]" -f $usbIdentity.VendorProductId, $serialText, $usbSource)
+    if ($usbIdentity) {
+        if ($usbIdentity.SerialNumber) { $serialText = "serial $($usbIdentity.SerialNumber)" }
+        Write-Ok ("USB stick: {0}, {1} [{2}]" -f $usbIdentity.VendorProductId, $serialText, $usbSource)
 
-    if (-not $usbIdentity.SerialNumber) {
-        if ($usbSource -ne 'Simulate') {
+        if (-not $usbIdentity.SerialNumber) {
             Write-Warn 'This stick has no serial number (some cheap bridges report none). Any stick of the same model will be used - keep the log stick in a drawer or use another stick.'
         }
-    }
-    if ($usbSource -like "existing*" -and -not $VendorProductId) {
-        Write-Info "Re-run with -VendorProductId '<vid>' -SerialNumber '<serial>' to point at a different stick."
+        if ($usbSource -like "existing*" -and -not $VendorProductId) {
+            Write-Info "Re-run with -VendorProductId '<vid>' -SerialNumber '<serial>' to point at a different stick."
+        }
     }
 
-    $usbConnected = $false
     $usbMounted = $false
-    if ($Simulate) {
-        Write-Ok 'Simulated: USB stick present and mounted (no hardware touched).'
-        $usbConnected = $true
-        $usbMounted = $true
+    if (-not $usbIdentity) {
+        Write-Plan 'Would check whether the stick is connected and create the exchange folder on it.'
     }
     elseif ($DryRun) {
         $matching = @(Get-MatchingUsbDisks -VidPid $usbIdentity.VendorProductId -Serial $usbIdentity.SerialNumber)
@@ -1180,7 +1171,6 @@ function Invoke-Main {
             Write-Warn 'That is fine: the scheduled task runs whenever the stick is inserted later.'
         }
         else {
-            $usbConnected = $true
             $letter = Get-ReadyDriveLetter -DiskIndex $matching[0].DiskIndex -TimeoutSeconds 20
             if ($letter) {
                 $usbMounted = $true
@@ -1202,20 +1192,6 @@ function Invoke-Main {
 
     $hoursText = $Hours.ToString([System.Globalization.CultureInfo]::InvariantCulture)
 
-    $usbRequired = @(
-        "-VendorProductId '$($usbIdentity.VendorProductId)'"
-        "-LocalLogRoot '$LocalLogRoot'"
-        "-StickFolder '$StickFolder'"
-        "-LogPath '$usbLogPath'"
-    )
-    $usbForbidden = @()
-    if ($usbIdentity.SerialNumber) {
-        $usbRequired += "-SerialNumber '$($usbIdentity.SerialNumber)'"
-    }
-    else {
-        $usbForbidden += '-SerialNumber'
-    }
-
     $pullRequired = @(
         "-Hours $hoursText"
         "-Dest '$LocalLogRoot'"
@@ -1228,10 +1204,13 @@ function Invoke-Main {
     else {
         $pullForbidden += '-PythonExe'
     }
+    if ($identityFile) {
+        $pullRequired += "-IdentityFile '$identityFile'"
+    }
+    else {
+        $pullForbidden += '-IdentityFile'
+    }
 
-    $usbConfigured = (Test-TaskArguments -TaskName $usbTaskName -RequiredArguments $usbRequired -ForbiddenArguments $usbForbidden) -and
-                     (Test-TaskPrincipal -TaskName $usbTaskName -RunAsUser $RunAsUser) -and
-                     (Test-UsbTaskTriggers -TaskName $usbTaskName)
     $pullConfigured = (Test-TaskArguments -TaskName $pullTaskName -RequiredArguments $pullRequired -ForbiddenArguments $pullForbidden) -and
                       (Test-TaskPrincipal -TaskName $pullTaskName -RunAsUser $RunAsUser) -and
                       (Test-PullTaskTriggers -TaskName $pullTaskName -RepeatMinutes $RepeatMinutes)
@@ -1244,25 +1223,49 @@ function Invoke-Main {
         RunAsUser     = $RunAsUser
     }
     if ($pythonExePinned) { $pullHelperParams['PythonExe'] = $pythonExePinned }
+    if ($identityFile) { $pullHelperParams['IdentityFile'] = $identityFile }
 
     Set-ScheduledTaskFromHelper -TaskName $pullTaskName -HelperScript $pullHelperPath `
         -HelperParameters $pullHelperParams `
         -RequiredArguments $pullRequired -ForbiddenArguments $pullForbidden `
-        -AlreadyConfigured $pullConfigured
+        -AlreadyConfigured $pullConfigured -ForceRegister:$Force -PlanOnly:$DryRun
 
-    $usbHelperParams = @{
-        VendorProductId = $usbIdentity.VendorProductId
-        LocalLogRoot    = $LocalLogRoot
-        StickFolder     = $StickFolder
-        LogPath         = $usbLogPath
-        RunAsUser       = $RunAsUser
+    if ($usbIdentity) {
+        $usbRequired = @(
+            "-VendorProductId '$($usbIdentity.VendorProductId)'"
+            "-LocalLogRoot '$LocalLogRoot'"
+            "-StickFolder '$StickFolder'"
+            "-LogPath '$usbLogPath'"
+        )
+        $usbForbidden = @()
+        if ($usbIdentity.SerialNumber) {
+            $usbRequired += "-SerialNumber '$($usbIdentity.SerialNumber)'"
+        }
+        else {
+            $usbForbidden += '-SerialNumber'
+        }
+
+        $usbConfigured = (Test-TaskArguments -TaskName $usbTaskName -RequiredArguments $usbRequired -ForbiddenArguments $usbForbidden) -and
+                         (Test-TaskPrincipal -TaskName $usbTaskName -RunAsUser $RunAsUser) -and
+                         (Test-UsbTaskTriggers -TaskName $usbTaskName)
+
+        $usbHelperParams = @{
+            VendorProductId = $usbIdentity.VendorProductId
+            LocalLogRoot    = $LocalLogRoot
+            StickFolder     = $StickFolder
+            LogPath         = $usbLogPath
+            RunAsUser       = $RunAsUser
+        }
+        if ($usbIdentity.SerialNumber) { $usbHelperParams['SerialNumber'] = $usbIdentity.SerialNumber }
+
+        Set-ScheduledTaskFromHelper -TaskName $usbTaskName -HelperScript $usbHelperPath `
+            -HelperParameters $usbHelperParams `
+            -RequiredArguments $usbRequired -ForbiddenArguments $usbForbidden `
+            -AlreadyConfigured $usbConfigured -ForceRegister:$Force -PlanOnly:$DryRun
     }
-    if ($usbIdentity.SerialNumber) { $usbHelperParams['SerialNumber'] = $usbIdentity.SerialNumber }
-
-    Set-ScheduledTaskFromHelper -TaskName $usbTaskName -HelperScript $usbHelperPath `
-        -HelperParameters $usbHelperParams `
-        -RequiredArguments $usbRequired -ForbiddenArguments $usbForbidden `
-        -AlreadyConfigured $usbConfigured
+    else {
+        Write-Plan "Would register scheduled task '$usbTaskName' once the USB stick is known (-VendorProductId or the insert prompt)."
+    }
 
     # ------------------------------------------------------------- [6] verify
     Write-Step 'Verifying'
@@ -1283,49 +1286,45 @@ function Invoke-Main {
             }
         }
 
-        if ($Simulate) {
-            Write-Info 'Simulate: skipping the live worker tests (no hardware in use).'
+        Write-Info 'Running the robot pull worker with -DryRun...'
+        $pullTestArgs = @('-Hours', $hoursText, '-Dest', $LocalLogRoot, '-LogPath', $pullLogPath, '-DryRun')
+        if ($pythonExePinned) { $pullTestArgs += @('-PythonExe', $pythonExePinned) }
+        if ($identityFile) { $pullTestArgs += @('-IdentityFile', $identityFile) }
+        $pullRes = Invoke-ChildPowerShell -ScriptPath $pullWrapperPath -Arguments $pullTestArgs
+        if ($pullRes.ExitCode -eq 0) {
+            Write-Ok 'Robot pull dry-run exited 0 (robot ready, or not tethered - both are normal).'
         }
         else {
-            Write-Info 'Running the robot pull worker with -DryRun...'
-            $pullTestArgs = @('-Hours', $hoursText, '-Dest', $LocalLogRoot, '-LogPath', $pullLogPath, '-DryRun')
-            if ($pythonExePinned) { $pullTestArgs += @('-PythonExe', $pythonExePinned) }
-            $pullRes = Invoke-ChildPowerShell -ScriptPath $pullWrapperPath -Arguments $pullTestArgs
-            if ($pullRes.ExitCode -eq 0) {
-                Write-Ok 'Robot pull dry-run exited 0 (robot ready, or not tethered - both are normal).'
-            }
-            else {
-                Write-Fail "Robot pull dry-run exited $($pullRes.ExitCode)."
-                Write-IndentedTail -Text $pullRes.Output
-            }
+            Write-Fail "Robot pull dry-run exited $($pullRes.ExitCode)."
+            Write-IndentedTail -Text $pullRes.Output
+        }
 
-            if ($usbMounted) {
-                Write-Info 'Running the USB sync worker once with -CopyOnly (syncs both ways, does not eject)...'
-                $usbTestArgs = @(
-                    '-VendorProductId', $usbIdentity.VendorProductId
-                    '-LocalLogRoot', $LocalLogRoot
-                    '-StickFolder', $StickFolder
-                    '-LogPath', $usbLogPath
-                    '-ArrivalGraceSeconds', '0'
-                    '-MountTimeoutSeconds', '15'
-                    '-CopyOnly'
-                )
-                if ($usbIdentity.SerialNumber) { $usbTestArgs += @('-SerialNumber', $usbIdentity.SerialNumber) }
-                $usbRes = Invoke-ChildPowerShell -ScriptPath $usbWorkerPath -Arguments $usbTestArgs
-                if ($usbRes.ExitCode -eq 0) {
-                    Write-Ok 'USB copy-only sync test passed (stick left mounted; it is ejected on the next insertion).'
-                    $summary = @($usbRes.Output -split "`r?`n" | Where-Object { $_ -match 'Sync summary' }) | Select-Object -First 1
-                    if ($summary) { Write-Info $summary.Trim() }
-                }
-                else {
-                    Write-Fail "USB copy-only sync test exited $($usbRes.ExitCode)."
-                    Write-IndentedTail -Text $usbRes.Output
-                }
+        if ($usbMounted) {
+            Write-Info 'Running the USB sync worker once with -CopyOnly (syncs both ways, does not eject)...'
+            $usbTestArgs = @(
+                '-VendorProductId', $usbIdentity.VendorProductId
+                '-LocalLogRoot', $LocalLogRoot
+                '-StickFolder', $StickFolder
+                '-LogPath', $usbLogPath
+                '-ArrivalGraceSeconds', '0'
+                '-MountTimeoutSeconds', '15'
+                '-CopyOnly'
+            )
+            if ($usbIdentity.SerialNumber) { $usbTestArgs += @('-SerialNumber', $usbIdentity.SerialNumber) }
+            $usbRes = Invoke-ChildPowerShell -ScriptPath $usbWorkerPath -Arguments $usbTestArgs
+            if ($usbRes.ExitCode -eq 0) {
+                Write-Ok 'USB copy-only sync test passed (stick left mounted; it is ejected on the next insertion).'
+                $summary = @($usbRes.Output -split "`r?`n" | Where-Object { $_ -match 'Sync summary' }) | Select-Object -First 1
+                if ($summary) { Write-Info $summary.Trim() }
             }
             else {
-                Write-Info 'Skipping the USB copy-only sync test: the stick is not mounted right now.'
-                Write-Info 'Plug the stick in and run:  Start-ScheduledTask -TaskName UsbLogSync'
+                Write-Fail "USB copy-only sync test exited $($usbRes.ExitCode)."
+                Write-IndentedTail -Text $usbRes.Output
             }
+        }
+        else {
+            Write-Info 'Skipping the USB copy-only sync test: the stick is not mounted right now.'
+            Write-Info 'Plug the stick in and run:  Start-ScheduledTask -TaskName UsbLogSync'
         }
     }
 
@@ -1336,13 +1335,23 @@ function Invoke-Main {
     Write-Host '=========================================================' -ForegroundColor Cyan
     Write-Host ("  Shared log folder : {0}" -f $LocalLogRoot)
     $robotSummary = 'SSH not verified'
-    if ($robotSshOk -and $Simulate) { $robotSummary = 'simulated' }
-    elseif ($robotSshOk) { $robotSummary = 'SSH ready' }
+    if ($robotSshOk) {
+        $robotSummary = 'SSH ready'
+        if ($identityFile) { $robotSummary = "SSH ready (key: $identityFile)" }
+    }
+    elseif ($robotSshPlanned) {
+        $robotSummary = 'dry run: the SSH key would be installed if needed'
+    }
     Write-Host ("  Robot pull        : task '{0}', {1}" -f $pullTaskName, $robotSummary)
-    $identitySummary = $usbIdentity.VendorProductId
-    if ($usbIdentity.SerialNumber) { $identitySummary = "$identitySummary, serial $($usbIdentity.SerialNumber)" }
+    $identitySummary = 'not detected (dry run)'
+    if ($usbIdentity) {
+        $identitySummary = $usbIdentity.VendorProductId
+        if ($usbIdentity.SerialNumber) { $identitySummary = "$identitySummary, serial $($usbIdentity.SerialNumber)" }
+    }
     Write-Host ("  USB stick         : {0}" -f $identitySummary)
-    Write-Host ("  Tasks             : {0}, {1}" -f $pullTaskName, $usbTaskName)
+    $tasksSummary = "$pullTaskName, $usbTaskName"
+    if (-not $usbIdentity) { $tasksSummary = "$pullTaskName, $usbTaskName (once the stick is known)" }
+    Write-Host ("  Tasks             : {0}" -f $tasksSummary)
     Write-Host ("  Logs              : {0}" -f $pullLogPath)
     Write-Host ("                      {0}" -f $usbLogPath)
 
@@ -1371,6 +1380,15 @@ try {
     }
     if ($RepeatMinutes -lt 1) {
         throw '-RepeatMinutes must be at least 1.'
+    }
+    if (-not ($Hours -gt 0)) {
+        throw '-Hours must be greater than 0.'
+    }
+    if (-not $LocalLogRoot -or -not [System.IO.Path]::IsPathRooted($LocalLogRoot)) {
+        throw "-LocalLogRoot must be an absolute path (e.g. C:\RobotLogs), got '$LocalLogRoot'."
+    }
+    if (-not $StickFolder -or $StickFolder -eq '.' -or $StickFolder -eq '..' -or $StickFolder -match '[\\/:*?"<>|]') {
+        throw "-StickFolder must be a single folder name (no path separators, '..' or reserved characters), got '$StickFolder'."
     }
     Invoke-Main
 }

@@ -11,9 +11,13 @@
       1. On an event - Microsoft-Windows-NetworkProfile/Operational, Event ID 10000
          ("network connected"). Fires whenever Windows joins a network; the Python script
          exits immediately (and quietly) unless the roboRIO answers on its SSH port.
-      2. At log on, repeated every -RepeatMinutes (default 2). Catches the case where the
+      2. At log on, repeated every -RepeatMinutes (default 5). Catches the case where the
          laptop was already on the robot network at logon or the network-profile event was
          missed. Also exits immediately when the robot is not reachable.
+
+    The task must run as the logged-on interactive user: unattended SSH needs the user's
+    SSH key and known_hosts from their profile. -IdentityFile pins a specific SSH private
+    key instead of relying on the default key discovery.
 
     The event trigger is built as a CIM object (New-ScheduledTaskTrigger cannot create event
     triggers) and registered together with the logon trigger and task settings via
@@ -29,6 +33,8 @@
 
 .NOTES
     Requires administrator rights. See docs/RobotLogPull.md for the one-time SSH key setup.
+    Register the task as the logged-on interactive user (the default), not SYSTEM, because
+    the SSH key and known_hosts live in that user's profile.
 #>
 [CmdletBinding()]
 param(
@@ -41,6 +47,9 @@ param(
     # Passed through to pull-robot-logs.ps1. Empty = auto-detect python/python3/py.
     [string]$PythonExe = '',
 
+    # Optional SSH private key passed through to pull-robot-logs.ps1 (ssh -i).
+    [string]$IdentityFile = '',
+
     # How far back to look for logs, in hours.
     [double]$Hours = 48,
 
@@ -51,7 +60,7 @@ param(
     [string]$LogPath = "$env:ProgramData\RobotLogPull\robot-log-pull.log",
 
     # Repetition interval for the logon trigger, in minutes.
-    [int]$RepeatMinutes = 2,
+    [int]$RepeatMinutes = 5,
 
     # Event log / provider / ID of the "network connected" event.
     [string]$EventLog = 'Microsoft-Windows-NetworkProfile/Operational',
@@ -94,11 +103,19 @@ if ($NoLogonTrigger -and $NoNetworkTrigger) {
 if ($RepeatMinutes -lt 1) {
     throw "-RepeatMinutes must be at least 1."
 }
+if ($Hours -le 0) {
+    throw "-Hours must be greater than 0."
+}
+
+if ($RunAsUser -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$') {
+    throw "The PullRobotLogs task cannot run as SYSTEM: unattended SSH needs an SSH key and known_hosts from the logged-on user's profile. Use the logged-on user (the default) instead, or run as SYSTEM only the UsbLogSync task registered by install-usb-log-sync-task.ps1."
+}
 
 # The action arguments wrap each value in single quotes; an embedded quote would end the
 # literal early and produce a task that starts but cannot parse its own arguments.
 $singleQuotedValues = @(
     [pscustomobject]@{ Name = 'PythonExe'; Value = $PythonExe }
+    [pscustomobject]@{ Name = 'IdentityFile'; Value = $IdentityFile }
     [pscustomobject]@{ Name = 'Dest'; Value = $Dest }
     [pscustomobject]@{ Name = 'LogPath'; Value = $LogPath }
 )
@@ -135,6 +152,7 @@ $argList = @(
     "-LogPath '$LogPath'"
 )
 if ($PythonExe) { $argList += @('-PythonExe', "'$PythonExe'") }
+if ($IdentityFile) { $argList += @('-IdentityFile', "'$IdentityFile'") }
 $arguments = $argList -join ' '
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
 
@@ -162,7 +180,7 @@ if (-not $NoLogonTrigger) {
 }
 
 # ---- Build the principal and settings ------------------------------------------
-$logonType = if ($RunAsUser -match '^(SYSTEM|NT AUTHORITY\\SYSTEM|S-1-5-18)$') { 'ServiceAccount' } else { 'InteractiveToken' }
+$logonType = 'InteractiveToken'
 $principal = New-ScheduledTaskPrincipal -UserId $RunAsUser -LogonType $logonType -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `

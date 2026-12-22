@@ -12,7 +12,8 @@
     The wrapper locates a Python interpreter (-PythonExe, then python/python3 on PATH, then
     the 'py' launcher), runs the Python script, and appends a line to the log if Python
     itself could not be started. The Python script writes its own timestamped lines to the
-    same log (via --log).
+    same log (via --log). -IdentityFile is passed through to pull_robot_logs.py as
+    --identity-file (an SSH private key for the robot login).
 
     Exit code is the Python script's exit code: 0 = pulled or nothing to do (including
     "not on the robot network"), 1 = real failure.
@@ -27,6 +28,9 @@
 param(
     # Python interpreter or command name. Auto-detected when empty.
     [string]$PythonExe = '',
+
+    # SSH private key passed to pull_robot_logs.py --identity-file.
+    [string]$IdentityFile = '',
 
     # Defaults to pull_robot_logs.py next to this script.
     [string]$ScriptPath = '',
@@ -52,6 +56,15 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
+# Shared helpers (log trimming, Python detection) live in one library so this wrapper
+# and the other pit laptop scripts stay in sync.
+$scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
+$commonPath = Join-Path $scriptDir 'lib\PitCommon.ps1'
+if (-not (Test-Path -LiteralPath $commonPath -PathType Leaf)) {
+    throw "Shared library not found at '$commonPath' - the repo is incomplete."
+}
+. $commonPath
+
 function Write-WrapperLog {
     param([string]$Message, [string]$Level = 'INFO')
     $line = '{0:yyyy-MM-dd HH:mm:ss} [{1}] {2}' -f (Get-Date), $Level, $Message
@@ -60,6 +73,7 @@ function Write-WrapperLog {
         if ($dir -and -not (Test-Path -LiteralPath $dir)) {
             New-Item -ItemType Directory -Path $dir -Force | Out-Null
         }
+        Limit-LogFileSize -Path $LogPath
         Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8
     }
     catch {
@@ -68,7 +82,6 @@ function Write-WrapperLog {
 }
 
 if (-not $ScriptPath) {
-    $scriptDir = if ($PSScriptRoot) { $PSScriptRoot } else { Split-Path -Parent $MyInvocation.MyCommand.Path }
     $ScriptPath = Join-Path $scriptDir 'pull_robot_logs.py'
 }
 if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
@@ -78,36 +91,14 @@ if (-not (Test-Path -LiteralPath $ScriptPath -PathType Leaf)) {
 }
 $ScriptPath = (Resolve-Path -LiteralPath $ScriptPath -ErrorAction Stop).Path
 
-function Resolve-Python {
-    param([string]$Requested)
-
-    if ($Requested) {
-        $cmd = Get-Command $Requested -ErrorAction SilentlyContinue
-        if (-not $cmd) {
-            throw "Python interpreter '$Requested' was not found on PATH."
-        }
-        return [pscustomobject]@{ Exe = $cmd.Source; Prefix = @() }
-    }
-
-    # The Microsoft Store app-execution aliases live in ...\Microsoft\WindowsApps\ and fail
-    # with "Python was not found" when no real Python is installed. Skip them so the 'py'
-    # launcher is tried instead.
-    $storeAliasPattern = '\\Microsoft\\WindowsApps\\'
-    foreach ($candidate in @('python', 'python3')) {
-        $cmd = Get-Command $candidate -ErrorAction SilentlyContinue
-        if (-not $cmd) { continue }
-        if ($cmd.Source -match $storeAliasPattern) { continue }
-        return [pscustomobject]@{ Exe = $cmd.Source; Prefix = @() }
-    }
-
-    $launcher = Get-Command 'py' -ErrorAction SilentlyContinue
-    if ($launcher) { return [pscustomobject]@{ Exe = $launcher.Source; Prefix = @('-3') } }
-
-    throw 'Python was not found. Install Python 3 or pass -PythonExe with the full path to python.exe.'
-}
-
 try {
-    $python = Resolve-Python -Requested $PythonExe
+    $python = Resolve-PythonInterpreter -Requested $PythonExe
+    if (-not $python) {
+        if ($PythonExe) {
+            throw "Python interpreter '$PythonExe' was not found on PATH."
+        }
+        throw 'Python was not found. Install Python 3 or pass -PythonExe with the full path to python.exe.'
+    }
 }
 catch {
     Write-WrapperLog $_.Exception.Message 'ERROR'
@@ -126,6 +117,7 @@ $pythonArgs += @('--hours', $hoursText, '--dest', $Dest, '--log', $LogPath)
 if ($DryRun)   { $pythonArgs += '--dry-run' }
 if ($Force)    { $pythonArgs += '--force' }
 if ($AllowWireless) { $pythonArgs += '--allow-wireless' }
+if ($IdentityFile) { $pythonArgs += @('--identity-file', $IdentityFile) }
 
 # Under $ErrorActionPreference = 'Stop', any line the child writes to stderr becomes a
 # terminating NativeCommandError because of 2>&1 - which would kill the wrapper before it

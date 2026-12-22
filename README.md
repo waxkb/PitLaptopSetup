@@ -35,9 +35,12 @@ What it does, in order:
    OpenSSH client (installs the `OpenSSH.Client` capability if missing), repo files.
 2. **Shared log folder** — creates `C:\RobotLogs`.
 3. **Robot SSH key** — tests non-interactive login; if that is not set up yet, pauses so
-   you can tether the robot ("press Enter when tethered"), generates a key if needed,
-   seeds `known_hosts`, appends the public key to `/home/lvuser/.ssh/authorized_keys` in
-   one `ssh` call (which may ask for the lvuser password), then re-tests.
+   you can tether the robot ("press Enter when tethered"), picks an unprotected SSH key
+   (an existing `id_ed25519`/`id_rsa` without a passphrase, or creates a dedicated
+   `~/.ssh/pit_laptop_ed25519` and pins it in the task with `-IdentityFile`), seeds
+   `known_hosts`, offers to remove a stale entry when the roboRIO's host key changed (after
+   a re-image), appends the public key to `/home/lvuser/.ssh/authorized_keys` once in one
+   `ssh` call (which may ask for the lvuser password), then re-tests.
 4. **USB stick** — reuses the stick already configured in `UsbLogSync`, or uses
    `-VendorProductId`/`-SerialNumber`, or prompts **"Insert the USB log stick now"** and
    reads its VID/PID and serial from PnP (it also waits for the drive letter and creates
@@ -54,18 +57,23 @@ passwordless login already works, and nothing is re-registered when it already m
 
 | Switch | Meaning |
 |---|---|
-| `-DryRun` | Print every planned action and change nothing (read-only probes; no admin needed). |
-| `-Simulate` | Synthetic robot + USB data so the whole workflow runs without hardware; tasks are still registered for real unless combined with `-DryRun`. |
+| `-DryRun` | Print every planned action and change nothing (read-only probes; no admin needed; never prompts — an unknown USB stick is reported as "would prompt", and a missing Python/OpenSSH as a plan line). |
 | `-Uninstall` | Remove both scheduled tasks; logs and folders are left alone. |
 | `-Force` | Re-register both tasks even when they are already configured. |
 | `-VendorProductId`, `-SerialNumber` | Configure the stick without the insert prompt (e.g. `-VendorProductId 'VID_0781&PID_5583' -SerialNumber '4C530001234567890'`). |
-| `-LocalLogRoot`, `-StickFolder`, `-Hours`, `-RepeatMinutes`, `-PythonExe`, `-RunAsUser` | Passed through to the two tasks (defaults match the sections below). |
+| `-LocalLogRoot`, `-StickFolder`, `-Hours`, `-RepeatMinutes`, `-PythonExe`, `-RunAsUser` | Passed through to the two tasks (defaults match the sections below). `-LocalLogRoot` must be an absolute path, `-StickFolder` a single folder name, `-Hours` greater than 0. |
 
-Offline preview on any machine (no stick, no robot, no changes):
+Preview on any machine (no changes, no prompts):
 
 ```powershell
-.\scripts\install-all.ps1 -DryRun -Simulate
+.\scripts\install-all.ps1 -DryRun
 ```
+
+`-RunAsUser` must be the logged-on interactive user: the robot pull needs that user's
+SSH key and `known_hosts`, and the USB Shell eject verb needs an interactive desktop.
+`-RunAsUser SYSTEM` is rejected by `install-all.ps1`; to run only `UsbLogSync` as SYSTEM
+(no user logged on), register it directly with
+`scripts\install-usb-log-sync-task.ps1 -RunAsUser SYSTEM` (see Troubleshooting).
 
 When passing arguments through `install-pit-laptop.cmd`, use double quotes
 (`-VendorProductId "VID_0781&PID_5583"`); in a PowerShell prompt single quotes work too.
@@ -101,6 +109,12 @@ scripts/tests/
   test_pull_robot_logs.py         # unit tests for the guards and fetch hand-off
 ```
 
+Run the unit tests from the repo root (on any OS, Python 3 only):
+
+```powershell
+python -m unittest discover -s scripts/tests
+```
+
 ---
 
 ## Part 2 — USB log sharing
@@ -129,6 +143,8 @@ README.md
 install-pit-laptop.cmd           # double-click wrapper: UAC elevation -> scripts\install-all.ps1
 scripts/
   install-all.ps1               # one-shot guided installer for both parts
+  lib/
+    PitCommon.ps1                # shared helpers dot-sourced by installer, workers and wrapper
   usb-log-sync.ps1              # the worker: match stick -> sync logs both ways -> eject
   install-usb-log-sync-task.ps1 # registers the UsbLogSync task (optional, one-shot)
   pull_robot_logs.py            # robot log pull worker (see docs/RobotLogPull.md)
@@ -514,7 +530,8 @@ You can also see the same arrival event in the **System** log that the trigger l
 - Windows can emit several USB events for one insertion (hub, disk, volume). The script is idempotent: files already on both sides with the same size/timestamp are skipped, and once ejected the volume is gone so later runs find nothing.
 
 **I need this to work when nobody is logged in.**
-- Register the task as `SYSTEM` (`-RunAsUser SYSTEM`) and set `LogonType` to `ServiceAccount` (the helper script detects `SYSTEM`). Copying and `mountvol /p` work; the Shell eject verb does not, so the log will show the fallback path. Accept that the drive is dismounted but may still be powered.
+- For the USB sync: register the `UsbLogSync` task as `SYSTEM` (`install-usb-log-sync-task.ps1 -RunAsUser SYSTEM`; the helper sets `LogonType` to `ServiceAccount`). Copying and `mountvol /p` work; the Shell eject verb does not, so the log will show the fallback path. Accept that the drive is dismounted but may still be powered. `install-all.ps1` rejects `-RunAsUser SYSTEM` because the robot pull needs the logged-on user's SSH key.
+- The robot pull (`PullRobotLogs`) cannot run as `SYSTEM`: unattended SSH uses the SSH key and `known_hosts` from the running account's profile, and the helper rejects `SYSTEM`. It runs as the logged-on interactive user, so it is active whenever that user is logged on (including at the lock screen).
 
 **Windows shows "This device is currently in use" dialog on eject.**
 - That is the Shell's own prompt, usually triggered by an open Explorer window on the drive. The task runs with `-NonInteractive` so it won't hang on the dialog; the fallback handles it. Close Explorer windows on removable drives habitually.
@@ -585,4 +602,6 @@ Get-Content 'C:\ProgramData\UsbLogSync\usb-log-sync.log' -Wait -Tail 20
 - The sync is a plain `Copy-Item` per file with no retry. If a copy fails part-way, the partial destination file is removed so the next insertion retries it cleanly (instead of the fresh timestamp making the half-written copy look "newer"). If you need atomicity, copy to `*.partial` and rename.
 - The "identical" check compares size and a ±3 s timestamp window (FAT32 stores 2 s resolution, exFAT rounds), so a byte-identical file is skipped even though its ticks differ.
 - The task runs as whichever account registered it; `-LocalLogRoot` and `-LogPath` must be writable by that account.
+- `UsbLogSync` has only the USB-arrival event trigger, no logon trigger: a stick left inserted across a reboot/logon is processed on the next plug-in, not at logon. (The 120 s arrival window intentionally ignores sticks that were already attached.)
+- The timestamped logs (`usb-log-sync.log`, `robot-log-pull.log`) are capped: once a log passes ~2 MB it is trimmed to its newest lines (~1 MB / last 2000 lines) on the next write.
 - All device matching is by VID/PID/serial only — no mounting by label, no volume GUIDs, no encryption or BitLocker handling.

@@ -175,12 +175,12 @@ class PullRobotLogsTests(unittest.TestCase):
 
         downloaded = []
 
-        def fake_find(host, remote_dir, lookback_minutes):
+        def fake_find(host, remote_dir, lookback_minutes, ssh_options=None):
             if remote_dir == pull.ROBORIO_LOG_DIR:
                 return robo_logs
             return None
 
-        def fake_download(host, dest_root, logs):
+        def fake_download(host, dest_root, logs, ssh_options=None):
             downloaded.extend(logs)
             return 0
 
@@ -203,7 +203,7 @@ class PullRobotLogsTests(unittest.TestCase):
         seen_minutes = []
 
         with mock.patch.object(pull, "ssh_ready", return_value=(True, "")), mock.patch.object(
-            pull, "find_recent_logs", side_effect=lambda host, remote, minutes: seen_minutes.append(minutes) or []
+            pull, "find_recent_logs", side_effect=lambda host, remote, minutes, *args: seen_minutes.append(minutes) or []
         ):
             exit_code, _ = self.run_main("--force", "--hours", "6")
 
@@ -213,7 +213,7 @@ class PullRobotLogsTests(unittest.TestCase):
     def test_dry_run_lists_logs_without_downloading(self):
         robo_logs = [("/home/lvuser/logs/a.wpilog", "a.wpilog", 2048)]
 
-        def fake_find(host, remote_dir, lookback_minutes):
+        def fake_find(host, remote_dir, lookback_minutes, ssh_options=None):
             return robo_logs if remote_dir == pull.ROBORIO_LOG_DIR else []
 
         with mock.patch.object(pull, "ssh_ready", return_value=(True, "")), mock.patch.object(
@@ -228,7 +228,7 @@ class PullRobotLogsTests(unittest.TestCase):
     def test_download_failure_returns_failure(self):
         robo_logs = [("/home/lvuser/logs/a.wpilog", "a.wpilog", 2048)]
 
-        def fake_find(host, remote_dir, lookback_minutes):
+        def fake_find(host, remote_dir, lookback_minutes, ssh_options=None):
             return robo_logs if remote_dir == pull.ROBORIO_LOG_DIR else []
 
         with mock.patch.object(pull, "ssh_ready", return_value=(True, "")), mock.patch.object(
@@ -242,7 +242,7 @@ class PullRobotLogsTests(unittest.TestCase):
     def test_host_is_passed_to_ssh_helpers(self):
         seen_hosts = []
 
-        def fake_find(host, remote_dir, lookback_minutes):
+        def fake_find(host, remote_dir, lookback_minutes, ssh_options=None):
             seen_hosts.append(host)
             return []
 

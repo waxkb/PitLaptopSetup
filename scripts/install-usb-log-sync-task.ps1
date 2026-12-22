@@ -85,6 +85,10 @@ if ($SerialNumber -and $SerialNumber -notmatch '^[A-Za-z0-9_\-]+$') {
     Write-Warning "SerialNumber '$SerialNumber' contains unusual characters; verify it matches the value shown in Task Scheduler history."
 }
 
+if (-not $StickFolder -or $StickFolder -eq '.' -or $StickFolder -eq '..' -or $StickFolder -match '[\\/:*?"<>|]') {
+    throw "-StickFolder must be a single folder name (no path separators, '..' or reserved characters), got '$StickFolder'."
+}
+
 if ($CopyOnly -and $EjectOnly) {
     throw "-CopyOnly and -EjectOnly are mutually exclusive."
 }

@@ -20,8 +20,9 @@ What it does:
   4. Fetch: finds `.wpilog` / `.hoot` logs modified in the last --hours in the roboRIO's log
      directory (/home/lvuser/logs) and on its USB stick (/U), skips files already present
      in the destination with the same size, and scp's the rest into the destination folder
-     preserving subfolders.
-  5. A timestamped log file, because a scheduled run has no console to look at.
+     preserving subfolders. Each file is written to a `.partial` name and renamed into place
+     only after scp succeeds, so the USB log sync never copies a half-written file.
+  5. A timestamped log file (size-capped), because a scheduled run has no console to look at.
 
 Logs land in --dest (default C:\\RobotLogs) - the same folder the USB log-sync stick
 exchanges (scripts/usb-log-sync.ps1) - so once a laptop pulls logs over SSH they can be
@@ -33,6 +34,7 @@ Usage:
     python scripts/pull_robot_logs.py --dry-run              # list what would be downloaded
     python scripts/pull_robot_logs.py --force                # skip the guards (off-network/radio)
     python scripts/pull_robot_logs.py --allow-wireless       # allow pulling over the radio
+    python scripts/pull_robot_logs.py --identity-file C:\\Keys\\roborio     # pin a private key
     python scripts/pull_robot_logs.py --dest D:\\Logs --log /tmp/pull.log
 
 Exit codes:
@@ -41,6 +43,7 @@ Exit codes:
 """
 
 import argparse
+import math
 import os
 import socket
 import subprocess
@@ -56,11 +59,18 @@ DEFAULT_LOOKBACK_HOURS = 48
 PROBE_TIMEOUT_SECONDS = 2.5
 SSH_PORT = 22
 SSH_CONNECT_TIMEOUT_SECONDS = 3
+SSH_COMMAND_TIMEOUT_SECONDS = 20
+FIND_TIMEOUT_SECONDS = 60
+SCP_TIMEOUT_SECONDS = 300
 # Phoenix writes hoot files into dated subfolders, so search a few levels deep.
 MAX_SEARCH_DEPTH = 3
 LOG_EXTENSIONS = ("wpilog", "hoot")
+PARTIAL_SUFFIX = ".partial"
 BYTES_PER_MEGABYTE = 1024 * 1024
 MINUTES_PER_HOUR = 60
+# Keep the append-only log from growing without bound on a machine that runs this forever.
+MAX_LOG_BYTES = 2 * 1024 * 1024
+LOG_TRIM_KEEP_BYTES = 1024 * 1024
 
 EXIT_OK = 0
 EXIT_FAILURE = 1
@@ -86,10 +96,30 @@ class Logger:
         print(line, flush=True)
         try:
             self.log_path.parent.mkdir(parents=True, exist_ok=True)
+            self._trim_if_too_large()
             with open(self.log_path, "a", encoding="utf-8") as log_file:
                 log_file.write(line + "\n")
         except OSError as exc:
             print(f"Could not write to log '{self.log_path}': {exc}", file=sys.stderr)
+
+    def _trim_if_too_large(self):
+        """Keeps only the newest tail once the log passes MAX_LOG_BYTES (best effort)."""
+        if not self.log_path.is_file() or self.log_path.stat().st_size <= MAX_LOG_BYTES:
+            return
+        try:
+            with open(self.log_path, "rb") as log_file:
+                log_file.seek(-LOG_TRIM_KEEP_BYTES, os.SEEK_END)
+                kept = log_file.read()
+            # Drop the first, probably partial, line so the kept log starts on a line boundary.
+            newline = kept.find(b"\n")
+            if newline != -1:
+                kept = kept[newline + 1 :]
+            temp_path = self.log_path.with_name(self.log_path.name + ".tmp")
+            with open(temp_path, "wb") as temp_file:
+                temp_file.write(kept)
+            os.replace(temp_path, self.log_path)
+        except OSError:
+            pass
 
 
 # ── Guards ───────────────────────────────────────────────────────────────────
@@ -129,9 +159,8 @@ def interface_media_type(local_address):
     if sys.platform != "win32":
         return None
 
-    safe_address = local_address.replace("'", "")
     command = (
-        f"$addr = Get-NetIPAddress -IPAddress '{safe_address}' -AddressFamily IPv4 -ErrorAction SilentlyContinue "
+        "$addr = Get-NetIPAddress -IPAddress $env:PIT_PROBE_ADDRESS -AddressFamily IPv4 -ErrorAction SilentlyContinue "
         "| Select-Object -First 1; "
         "if ($addr) { $adapter = Get-NetAdapter -InterfaceIndex $addr.InterfaceIndex -ErrorAction SilentlyContinue "
         "| Select-Object -First 1; if ($adapter) { \"$($adapter.MediaType)|$($adapter.PhysicalMediaType)\" } }"
@@ -142,6 +171,7 @@ def interface_media_type(local_address):
             capture_output=True,
             text=True,
             timeout=15,
+            env=dict(os.environ, PIT_PROBE_ADDRESS=local_address),
         )
     except (OSError, subprocess.SubprocessError):
         return None
@@ -188,48 +218,72 @@ def tether_check(address, port, log):
     return False
 
 
-def ssh_ready(host):
+def build_ssh_options(identity_file=None):
+    """SSH options for every ssh/scp call, optionally pinning one private key."""
+    options = list(SSH_OPTIONS)
+    if identity_file:
+        options += ["-o", "IdentitiesOnly=yes", "-i", str(identity_file)]
+    return options
+
+
+def ssh_ready(host, ssh_options=None):
     """Runs a trivial command over SSH to prove non-interactive login works.
 
     Returns (ok, error_text). BatchMode=yes means a missing key or an unknown host key
     fails immediately instead of hanging on a password/prompt in a headless task.
     """
-    result = subprocess.run(
-        ["ssh", *SSH_OPTIONS, host, "true"],
-        capture_output=True,
-        text=True,
-    )
+    options = SSH_OPTIONS if ssh_options is None else ssh_options
+    try:
+        result = subprocess.run(
+            ["ssh", *options, host, "true"],
+            capture_output=True,
+            text=True,
+            timeout=SSH_COMMAND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return False, f"ssh timed out after {SSH_COMMAND_TIMEOUT_SECONDS} s"
     return result.returncode == 0, result.stderr.strip()
 
 
 # ── Fetching ─────────────────────────────────────────────────────────────────
 
 
-def find_recent_logs(host, remote_dir, lookback_minutes):
+def find_recent_logs(host, remote_dir, lookback_minutes, ssh_options=None):
     """Returns [(remote_path, relative_path, size_bytes)] for recent logs under remote_dir.
 
-    Returns None if the directory could not be searched (e.g. no USB drive).
+    Returns None if the directory could not be searched (e.g. no USB drive) or the find
+    command timed out.
     """
+    options = SSH_OPTIONS if ssh_options is None else ssh_options
     name_filter = " -o ".join(f"-name '*.{ext}'" for ext in LOG_EXTENSIONS)
     # -H follows remote_dir itself if it is a symlink (/U -> /media/sda1)
     command = (
         f'[ -d "{remote_dir}" ] || exit 2; '
         f'find -H "{remote_dir}" -maxdepth {MAX_SEARCH_DEPTH} -type f '
         f"\\( {name_filter} \\) -mmin -{lookback_minutes} "
-        "-exec stat -c '%s|%n' {} + 2>/dev/null; true"
+        "-exec stat -c '%n|%s' {} + 2>/dev/null; true"
     )
-    result = subprocess.run(["ssh", *SSH_OPTIONS, host, command], capture_output=True, text=True)
+    try:
+        result = subprocess.run(
+            ["ssh", *options, host, command],
+            capture_output=True,
+            text=True,
+            timeout=FIND_TIMEOUT_SECONDS,
+        )
+    except subprocess.TimeoutExpired:
+        return None
     if result.returncode != 0:
         return None
 
     prefix = remote_dir.rstrip("/") + "/"
     logs = []
     for line in result.stdout.splitlines():
-        size_text, _, remote_path = line.partition("|")
-        if not size_text.isdigit() or not remote_path.startswith(prefix):
+        # rpartition keeps filenames containing '|' intact.
+        path_text, _, size_text = line.rpartition("|")
+        if not size_text.isdigit() or not path_text.startswith(prefix):
             continue
-        relative_path = remote_path[len(prefix) :]
-        logs.append((remote_path, relative_path, int(size_text)))
+        relative_path = path_text[len(prefix) :]
+        logs.append((path_text, relative_path, int(size_text)))
     return logs
 
 
@@ -238,27 +292,50 @@ def is_already_downloaded(dest_root, relative_path, size_bytes):
     return local_path.is_file() and local_path.stat().st_size == size_bytes
 
 
-def download_logs(host, dest_root, logs):
-    """SCP logs into dest_root, preserving subfolders. Returns the number that failed."""
-    # Group by destination folder so each folder takes a single scp connection.
-    by_local_dir = {}
-    for remote_path, relative_path, _ in logs:
-        local_dir = Path(dest_root, *relative_path.split("/")[:-1])
-        by_local_dir.setdefault(local_dir, []).append(remote_path)
+def download_logs(host, dest_root, logs, ssh_options=None):
+    """SCP logs into dest_root one file at a time. Returns the number that failed.
 
+    Each file lands as "<name>.partial" in its destination folder and is renamed into place
+    only after scp succeeds. The USB log sync copies C:\\RobotLogs, so it can never pick up
+    a half-written log; leftover ".partial" files never match LOG_EXTENSIONS and are ignored.
+    """
+    options = SSH_OPTIONS if ssh_options is None else ssh_options
     failed_count = 0
-    for local_dir, remote_paths in sorted(by_local_dir.items()):
-        local_dir.mkdir(parents=True, exist_ok=True)
-        sources = [f"{host}:{path}" for path in remote_paths]
-        result = subprocess.run(["scp", *SSH_OPTIONS, *sources, str(local_dir)], capture_output=True, text=True)
-        if result.returncode != 0:
-            failed_count += len(remote_paths)
-            detail = result.stderr.strip() or f"exit code {result.returncode}"
-            print(f"scp into {local_dir} failed: {detail}", file=sys.stderr)
+    for remote_path, relative_path, _ in logs:
+        local_path = Path(dest_root, *relative_path.split("/"))
+        local_path.parent.mkdir(parents=True, exist_ok=True)
+        partial_path = local_path.with_name(local_path.name + PARTIAL_SUFFIX)
+        # Deliberately unquoted: paths come from find under the fixed ASCII log
+        # directories, and OpenSSH >= 9 defaults to the SFTP protocol where a
+        # quoted path would be taken literally (quotes become part of the name).
+        source = f"{host}:{remote_path}"
+        error_detail = None
+        try:
+            result = subprocess.run(
+                ["scp", *options, source, str(partial_path)],
+                capture_output=True,
+                text=True,
+                timeout=SCP_TIMEOUT_SECONDS,
+            )
+        except subprocess.TimeoutExpired:
+            error_detail = f"timed out after {SCP_TIMEOUT_SECONDS} s"
+        else:
+            if result.returncode != 0:
+                error_detail = result.stderr.strip() or f"exit code {result.returncode}"
+
+        if error_detail is not None:
+            failed_count += 1
+            try:
+                partial_path.unlink()
+            except OSError:
+                pass
+            print(f"scp of {relative_path} failed: {error_detail}", file=sys.stderr)
+            continue
+        os.replace(partial_path, local_path)
     return failed_count
 
 
-def collect_recent_logs(host, hours, log):
+def collect_recent_logs(host, hours, log, ssh_options=None):
     """Returns {relative_path: (remote_path, relative_path, size_bytes)} for both sources."""
     lookback_minutes = max(1, round(hours * MINUTES_PER_HOUR))
     recent = {}
@@ -266,9 +343,9 @@ def collect_recent_logs(host, hours, log):
     # only fetched once (roboRIO wins).
     for source_name, remote_dir in (("roboRIO", ROBORIO_LOG_DIR), ("USB", ROBORIO_USB_LOG_DIR)):
         log(f"Searching {source_name} ({remote_dir}) for logs from the last {hours:g}h...")
-        logs = find_recent_logs(host, remote_dir, lookback_minutes)
+        logs = find_recent_logs(host, remote_dir, lookback_minutes, ssh_options)
         if logs is None:
-            log(f"  {source_name} unavailable (path missing or not readable)", "WARN")
+            log(f"  {source_name} unavailable (path missing, not readable, or search timed out)", "WARN")
             continue
         log(f"  Found {len(logs)} log(s)")
         for entry in logs:
@@ -276,24 +353,42 @@ def collect_recent_logs(host, hours, log):
     return recent
 
 
+def positive_hours(text):
+    """argparse type for --hours: a positive, finite number of hours."""
+    try:
+        hours = float(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"invalid number of hours: {text!r}") from None
+    if not math.isfinite(hours) or not hours > 0:
+        raise argparse.ArgumentTypeError(f"hours must be a positive, finite number: {text!r}")
+    return hours
+
+
 def run(args, log):
     host, address = parse_host(args.host)
     dest_root = Path(args.dest)
+    ssh_options = build_ssh_options(args.identity_file)
 
     if not args.force and not probe_tcp(address, args.port, args.probe_timeout):
         log(f"Robot {address} not reachable on port {args.port}; not on the robot network. Nothing to do.")
         return EXIT_OK
 
+    # Checked only once the robot is (or may be) reachable, so an off-network task fire
+    # still exits 0 quietly even if the key file has gone missing.
+    if args.identity_file and not args.identity_file.exists():
+        log(f"Identity file not found: {args.identity_file}", "ERROR")
+        return EXIT_FAILURE
+
     if not args.force and not args.allow_wireless and not tether_check(address, args.port, log):
         return EXIT_OK
 
-    ready, error_text = ssh_ready(host)
+    ready, error_text = ssh_ready(host, ssh_options)
     if not ready:
         log(f"SSH to {host} failed: {error_text or 'unknown error'}", "ERROR")
         log("Check the SSH key and that the roboRIO host key is in known_hosts (see docs/RobotLogPull.md).", "ERROR")
         return EXIT_FAILURE
 
-    recent = collect_recent_logs(host, args.hours, log)
+    recent = collect_recent_logs(host, args.hours, log, ssh_options)
     if not recent:
         log("No logs found in that window.")
         return EXIT_OK
@@ -315,7 +410,7 @@ def run(args, log):
     if args.dry_run or not to_download:
         return EXIT_OK
 
-    failed_count = download_logs(host, dest_root, to_download)
+    failed_count = download_logs(host, dest_root, to_download, ssh_options)
     if failed_count:
         log(f"{failed_count} log(s) failed to download.", "ERROR")
         return EXIT_FAILURE
@@ -330,7 +425,7 @@ def main(argv=None):
     )
     parser.add_argument(
         "--hours",
-        type=float,
+        type=positive_hours,
         default=DEFAULT_LOOKBACK_HOURS,
         help=f"how far back to look, in hours (default {DEFAULT_LOOKBACK_HOURS})",
     )
@@ -338,6 +433,12 @@ def main(argv=None):
         "--dest",
         default=str(DEFAULT_DEST),
         help=f"local folder to download into (default {DEFAULT_DEST})",
+    )
+    parser.add_argument(
+        "--identity-file",
+        type=Path,
+        default=None,
+        help="SSH private key to use (ssh -i ... with IdentitiesOnly=yes)",
     )
     parser.add_argument("--host", default=ROBORIO_HOST, help=f"roboRIO SSH target (default {ROBORIO_HOST})")
     parser.add_argument("--port", type=int, default=SSH_PORT, help=f"SSH port to probe (default {SSH_PORT})")
@@ -364,8 +465,9 @@ def main(argv=None):
     log = Logger(args.log)
     log(f"=== robot-log-pull start (pid {os.getpid()}) ===")
     log(
-        f"Args: host={args.host} hours={args.hours:g} dest={args.dest} dry_run={args.dry_run} "
-        f"force={args.force} allow_wireless={args.allow_wireless} probe_timeout={args.probe_timeout:g}"
+        f"Args: host={args.host} hours={args.hours:g} dest={args.dest} identity_file={args.identity_file} "
+        f"dry_run={args.dry_run} force={args.force} allow_wireless={args.allow_wireless} "
+        f"probe_timeout={args.probe_timeout:g}"
     )
 
     exit_code = EXIT_FAILURE
