@@ -81,6 +81,41 @@ function Write-WrapperLog {
     }
 }
 
+function Get-PullWorkerArguments {
+    <#
+        Builds the argument list handed to pull_robot_logs.py. -Hours is formatted with the
+        invariant culture: a native-command argument is stringified with the current
+        culture otherwise, and "1.5" would become "1,5" on comma-decimal locales.
+    #>
+    param(
+        [pscustomobject]$Interpreter,
+        [string]$ScriptPath,
+        [double]$Hours = 48,
+        [string]$Dest = 'C:\RobotLogs',
+        [string]$LogPath = '',
+        [string]$IdentityFile = '',
+        [switch]$DryRun,
+        [switch]$Force,
+        [switch]$AllowWireless
+    )
+
+    $hoursText = $Hours.ToString([System.Globalization.CultureInfo]::InvariantCulture)
+
+    $pythonArgs = @()
+    if ($Interpreter.Prefix) { $pythonArgs += @($Interpreter.Prefix) }
+    $pythonArgs += $ScriptPath
+    $pythonArgs += @('--hours', $hoursText, '--dest', $Dest, '--log', $LogPath)
+    if ($DryRun)        { $pythonArgs += '--dry-run' }
+    if ($Force)         { $pythonArgs += '--force' }
+    if ($AllowWireless) { $pythonArgs += '--allow-wireless' }
+    if ($IdentityFile)  { $pythonArgs += @('--identity-file', $IdentityFile) }
+    return $pythonArgs
+}
+
+# The Pester tests dot-source this file to reach the functions above; running it normally
+# (Task Scheduler, or by hand) still executes the wrapper flow underneath.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 if (-not $ScriptPath) {
     $ScriptPath = Join-Path $scriptDir 'pull_robot_logs.py'
 }
@@ -106,18 +141,9 @@ catch {
     exit 1
 }
 
-# Format the double with the invariant culture: a native-command argument is stringified
-# with the current culture otherwise, and "1.5" would become "1,5" on comma-decimal locales.
-$hoursText = $Hours.ToString([System.Globalization.CultureInfo]::InvariantCulture)
-
-$pythonArgs = @()
-$pythonArgs += $python.Prefix
-$pythonArgs += $ScriptPath
-$pythonArgs += @('--hours', $hoursText, '--dest', $Dest, '--log', $LogPath)
-if ($DryRun)   { $pythonArgs += '--dry-run' }
-if ($Force)    { $pythonArgs += '--force' }
-if ($AllowWireless) { $pythonArgs += '--allow-wireless' }
-if ($IdentityFile) { $pythonArgs += @('--identity-file', $IdentityFile) }
+$pythonArgs = Get-PullWorkerArguments -Interpreter $python -ScriptPath $ScriptPath `
+    -Hours $Hours -Dest $Dest -LogPath $LogPath -IdentityFile $IdentityFile `
+    -DryRun:$DryRun -Force:$Force -AllowWireless:$AllowWireless
 
 # Under $ErrorActionPreference = 'Stop', any line the child writes to stderr becomes a
 # terminating NativeCommandError because of 2>&1 - which would kill the wrapper before it

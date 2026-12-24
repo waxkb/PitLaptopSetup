@@ -146,7 +146,7 @@ function Get-ReadyUsbVolume {
     )
 
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $systemDrive = $env:SystemDrive.TrimEnd(':')
+    $systemDrive = Get-SystemDriveLetter
 
     do {
         $disks = @(Get-UsbDisks | Where-Object {
@@ -178,7 +178,7 @@ function Get-ReadyUsbVolume {
             if (-not $letter) { continue }
 
             # Never touch the drive Windows booted from, whatever the device says.
-            if ($letter -ieq $systemDrive) {
+            if ($systemDrive -and $letter -ieq $systemDrive) {
                 Write-LogOnce -Key "system:$letter" -Level 'WARN' -Message "Skipping drive $letter`: - it is the system drive."
                 continue
             }
@@ -495,61 +495,96 @@ function Dismount-UsbDrive {
 
 # -----------------------------------------------------------------------------
 # Main
-# -----------------------------------------------------------------------------
-if ($CopyOnly -and $EjectOnly) {
-    Write-Log "-CopyOnly and -EjectOnly are mutually exclusive; refusing to run." 'ERROR'
-    exit 1
-}
+function Invoke-UsbLogSync {
+    <#
+        Runs one sync attempt and returns the exit code: 0 = success or "not our drive",
+        1 = failure. Kept as a function (rather than code at the bottom of the file) so the
+        tests can exercise the sync / eject decision logic with the disk and eject helpers
+        mocked.
+    #>
+    param(
+        [string]$VendorProductId,
+        [string]$SerialNumber = '',
+        [string]$LocalLogRoot = 'C:\RobotLogs',
+        [string]$StickFolder = 'RobotLogs',
+        [string]$LogPath = '',
+        [int]$MountTimeoutSeconds = 60,
+        [int]$EjectTimeoutSeconds = 30,
+        [int]$ArrivalGraceSeconds = 120,
+        [switch]$CopyOnly,
+        [switch]$EjectOnly
+    )
 
-$exitCode = 0
-
-try {
-    Write-Log "=== usb-log-sync start (PID $PID) ==="
-    Write-Log "Args: VID/PID='$VendorProductId' Serial='$SerialNumber' LocalLogRoot='$LocalLogRoot' StickFolder='$StickFolder' CopyOnly=$CopyOnly EjectOnly=$EjectOnly ArrivalGraceSeconds=$ArrivalGraceSeconds"
-
-    $usb = Get-ReadyUsbVolume -VidPid $VendorProductId -Serial $SerialNumber `
-        -TimeoutSeconds $MountTimeoutSeconds -GraceSeconds $ArrivalGraceSeconds
-    if (-not $usb) {
-        # This is the normal path for every USB insertion that is not our stick.
-        Write-Log "No matching USB volume became ready within $MountTimeoutSeconds s. Nothing to do."
-        exit 0
+    if ($CopyOnly -and $EjectOnly) {
+        Write-Log "-CopyOnly and -EjectOnly are mutually exclusive; refusing to run." 'ERROR'
+        return 1
     }
 
-    $driveLetter = $usb.DriveLetter
-    $sourceRoot = "$driveLetter`:\"
-    Write-Log "Target volume: $driveLetter`: ($($usb.Volume.FileSystemLabel)) Size=$($usb.Volume.Size) FileSystem=$($usb.Volume.FileSystem)"
+    $exitCode = 0
 
-    $syncFailed = $false
+    try {
+        Write-Log "=== usb-log-sync start (PID $PID) ==="
+        Write-Log "Args: VID/PID='$VendorProductId' Serial='$SerialNumber' LocalLogRoot='$LocalLogRoot' StickFolder='$StickFolder' CopyOnly=$CopyOnly EjectOnly=$EjectOnly ArrivalGraceSeconds=$ArrivalGraceSeconds"
 
-    if (-not $EjectOnly) {
-        $sync = Sync-LogFiles -LocalRoot $LocalLogRoot -StickRoot $sourceRoot -StickFolder $StickFolder
-        if ($sync.Failed -gt 0) {
-            $syncFailed = $true
-            Write-Log "$($sync.Failed) file(s) failed to sync." 'ERROR'
+        $usb = Get-ReadyUsbVolume -VidPid $VendorProductId -Serial $SerialNumber `
+            -TimeoutSeconds $MountTimeoutSeconds -GraceSeconds $ArrivalGraceSeconds
+        if (-not $usb) {
+            # This is the normal path for every USB insertion that is not our stick.
+            Write-Log "No matching USB volume became ready within $MountTimeoutSeconds s. Nothing to do."
+            return 0
         }
-        Clear-VolumeWriteCache -DriveLetter $driveLetter
-    }
 
-    if ($syncFailed) {
-        # Never eject after a partial sync: the user would assume the logs are safely
-        # copied. Leave the drive mounted so the failure can be inspected and retried.
-        # This takes precedence over -CopyOnly so a failed sync is never reported as success.
-        Write-Log "Not ejecting $driveLetter`: because at least one file failed to sync." 'ERROR'
+        $driveLetter = $usb.DriveLetter
+        $sourceRoot = "$driveLetter`:\"
+        Write-Log "Target volume: $driveLetter`: ($($usb.Volume.FileSystemLabel)) Size=$($usb.Volume.Size) FileSystem=$($usb.Volume.FileSystem)"
+
+        $syncFailed = $false
+
+        if (-not $EjectOnly) {
+            $sync = Sync-LogFiles -LocalRoot $LocalLogRoot -StickRoot $sourceRoot -StickFolder $StickFolder
+            if ($sync.Failed -gt 0) {
+                $syncFailed = $true
+                Write-Log "$($sync.Failed) file(s) failed to sync." 'ERROR'
+            }
+            Clear-VolumeWriteCache -DriveLetter $driveLetter
+        }
+
+        if ($syncFailed) {
+            # Never eject after a partial sync: the user would assume the logs are safely
+            # copied. Leave the drive mounted so the failure can be inspected and retried.
+            # This takes precedence over -CopyOnly so a failed sync is never reported as success.
+            Write-Log "Not ejecting $driveLetter`: because at least one file failed to sync." 'ERROR'
+            $exitCode = 1
+        }
+        elseif ($CopyOnly) {
+            Write-Log "-CopyOnly set; leaving $driveLetter`: mounted."
+        }
+        elseif (-not (Dismount-UsbDrive -DriveLetter $driveLetter -TimeoutSeconds $EjectTimeoutSeconds)) {
+            $exitCode = 1
+        }
+    }
+    catch {
+        Write-Log "Unhandled error: $($_.Exception.Message)`n$($_.ScriptStackTrace)" 'ERROR'
         $exitCode = 1
     }
-    elseif ($CopyOnly) {
-        Write-Log "-CopyOnly set; leaving $driveLetter`: mounted."
+    finally {
+        Write-Log "=== usb-log-sync end (exit $exitCode) ==="
     }
-    elseif (-not (Dismount-UsbDrive -DriveLetter $driveLetter -TimeoutSeconds $EjectTimeoutSeconds)) {
-        $exitCode = 1
-    }
-}
-catch {
-    Write-Log "Unhandled error: $($_.Exception.Message)`n$($_.ScriptStackTrace)" 'ERROR'
-    $exitCode = 1
-}
-finally {
-    Write-Log "=== usb-log-sync end (exit $exitCode) ==="
+
+    return $exitCode
 }
 
-exit $exitCode
+# -----------------------------------------------------------------------------
+# Entry point
+# -----------------------------------------------------------------------------
+# The Pester tests dot-source this file (`. ./usb-log-sync.ps1 -VendorProductId ...`)
+# only to reach the functions above; running it normally (Task Scheduler, or by hand)
+# still executes the main flow underneath.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
+$usbExitCode = Invoke-UsbLogSync -VendorProductId $VendorProductId -SerialNumber $SerialNumber `
+    -LocalLogRoot $LocalLogRoot -StickFolder $StickFolder -LogPath $LogPath `
+    -MountTimeoutSeconds $MountTimeoutSeconds -EjectTimeoutSeconds $EjectTimeoutSeconds `
+    -ArrivalGraceSeconds $ArrivalGraceSeconds -CopyOnly:$CopyOnly -EjectOnly:$EjectOnly
+
+exit ([int]$usbExitCode)

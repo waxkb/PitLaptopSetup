@@ -332,7 +332,7 @@ function Test-SshKeyUnprotected {
     param([string]$KeygenExe, [string]$PrivateKeyPath)
     $keygen = if ($KeygenExe) { $KeygenExe } else { 'ssh-keygen' }
     if (-not (Get-Command $keygen -ErrorAction SilentlyContinue)) { return $true }
-    $res = Invoke-Native -FilePath $keygen -ArgumentList @('-y', '-P', '""', '-f', $PrivateKeyPath) -CaptureOutput
+    $res = Invoke-Native -FilePath $keygen -ArgumentList @('-y', '-P', (Get-EmptyNativeArgument), '-f', $PrivateKeyPath) -CaptureOutput
     return ($res.ExitCode -eq 0)
 }
 
@@ -373,9 +373,10 @@ function Get-SshKeyPair {
     if (Test-Path -LiteralPath $keyPath) {
         throw "$keyPath exists but $publicPath is missing. Restore the .pub file (ssh-keygen -y -f '$keyPath') or remove the key, then re-run."
     }
-    # -N '""' is the PowerShell 5.1 workaround for passing an empty passphrase.
+    # Get-EmptyNativeArgument picks the right spelling for an empty passphrase on this
+    # PowerShell version ('""' on 5.1 where empty arguments are dropped, '' on 7.3+).
     $res = Invoke-Native -FilePath $KeygenExe `
-        -ArgumentList @('-t', 'ed25519', '-N', '""', '-C', 'pit-laptop', '-f', $keyPath) `
+        -ArgumentList @('-t', 'ed25519', '-N', (Get-EmptyNativeArgument), '-C', 'pit-laptop', '-f', $keyPath) `
         -CaptureOutput
     if (-not (Test-Path -LiteralPath $keyPath) -or -not (Test-Path -LiteralPath $publicPath)) {
         throw "ssh-keygen failed (exit $($res.ExitCode)): $($res.Output.Trim())"
@@ -647,7 +648,7 @@ function Get-StickIdentity {
 function Get-ReadyDriveLetter {
     param([int]$DiskIndex, [int]$TimeoutSeconds = 20)
     $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
-    $systemDrive = $env:SystemDrive.TrimEnd(':')
+    $systemDrive = Get-SystemDriveLetter
     do {
         $letter = Get-DriveLetterForDisk -DiskIndex $DiskIndex
         if ($letter -and ($letter -ine $systemDrive)) {
@@ -1376,6 +1377,10 @@ function Invoke-Main {
 }
 
 # ---- Entry point -------------------------------------------------------------
+# The Pester tests dot-source this file to reach the functions above; running it normally
+# (double-click wrapper, or by hand) still executes the installer flow underneath.
+if ($MyInvocation.InvocationName -eq '.') { return }
+
 try {
     if ($env:OS -ne 'Windows_NT') {
         throw 'This installer only runs on Windows.'

@@ -131,12 +131,7 @@ if ($EventLog -match "['`"<>&]" -or $EventProvider -match "['`"<>&]") {
     throw "-EventLog / -EventProvider must not contain quotes or XML special characters (got '$EventLog' / '$EventProvider')."
 }
 
-$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($existing -and -not $Force -and -not $DryRun) {
-    throw "A task named '$TaskName' already exists. Re-run with -Force to replace it."
-}
-
-# ---- Build the action ---------------------------------------------------------
+# ---- Build the action arguments -----------------------------------------------
 $quotedScript = '"' + $ScriptPath + '"'
 # Format the double with the invariant culture: the joined argument string is written
 # with the current culture otherwise, and "1.5" would become "1,5" on comma-decimal
@@ -154,13 +149,44 @@ $argList = @(
 if ($PythonExe) { $argList += @('-PythonExe', "'$PythonExe'") }
 if ($IdentityFile) { $argList += @('-IdentityFile', "'$IdentityFile'") }
 $arguments = $argList -join ' '
+$logonType = 'InteractiveToken'
+
+# ---- Build the event subscription ---------------------------------------------
+$subscription = ''
+if (-not $NoNetworkTrigger) {
+    $subscription = "<QueryList><Query Id=`"0`" Path=`"$EventLog`"><Select Path=`"$EventLog`">*[System[Provider[@Name='$EventProvider'] and EventID=$EventId]]</Select></Query></QueryList>"
+}
+
+# The dry run happens before anything touches the Task Scheduler / CIM cmdlets, so the
+# preview also works without elevation and outside Windows.
+if ($DryRun) {
+    Write-Host "Dry run - nothing registered."
+    Write-Host "  Task name : $TaskName"
+    Write-Host "  Action    : powershell.exe $arguments"
+    Write-Host "  Runs as   : $RunAsUser ($logonType, HighestAvailable)"
+    Write-Host "  Settings  : IgnoreNew, 10-minute limit, allowed on battery"
+    if (-not $NoNetworkTrigger) {
+        Write-Host "  Trigger 1 : event $EventId from $EventProvider in $EventLog (+5s delay)"
+        Write-Host "              subscription: $subscription"
+    }
+    if (-not $NoLogonTrigger) {
+        Write-Host "  Trigger 2 : at logon, repeating every $RepeatMinutes minute(s)"
+    }
+    return
+}
+
+$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($existing -and -not $Force) {
+    throw "A task named '$TaskName' already exists. Re-run with -Force to replace it."
+}
+
+# ---- Build the action ---------------------------------------------------------
 $action = New-ScheduledTaskAction -Execute 'powershell.exe' -Argument $arguments
 
 # ---- Build the triggers -------------------------------------------------------
 $triggers = @()
 
 if (-not $NoNetworkTrigger) {
-    $subscription = "<QueryList><Query Id=`"0`" Path=`"$EventLog`"><Select Path=`"$EventLog`">*[System[Provider[@Name='$EventProvider'] and EventID=$EventId]]</Select></Query></QueryList>"
     $eventTriggerClass = Get-CimClass -ClassName 'MSFT_TaskEventTrigger' -Namespace 'Root/Microsoft/Windows/TaskScheduler'
     $eventTrigger = New-CimInstance -CimClass $eventTriggerClass -ClientOnly
     $eventTrigger.Enabled = $true
@@ -180,7 +206,6 @@ if (-not $NoLogonTrigger) {
 }
 
 # ---- Build the principal and settings ------------------------------------------
-$logonType = 'InteractiveToken'
 $principal = New-ScheduledTaskPrincipal -UserId $RunAsUser -LogonType $logonType -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet `
     -AllowStartIfOnBatteries `
@@ -188,22 +213,6 @@ $settings = New-ScheduledTaskSettingsSet `
     -MultipleInstances IgnoreNew `
     -ExecutionTimeLimit (New-TimeSpan -Minutes 10)
 $description = "Runs $ScriptPath when $EventProvider event $EventId appears in the $EventLog log and at logon. Pulls recent roboRIO logs over SSH when the robot is reachable."
-
-if ($DryRun) {
-    Write-Host "Dry run - nothing registered."
-    Write-Host "  Task name : $TaskName"
-    Write-Host "  Action    : powershell.exe $arguments"
-    Write-Host "  Runs as   : $RunAsUser ($logonType, HighestAvailable)"
-    Write-Host "  Settings  : IgnoreNew, 10-minute limit, allowed on battery"
-    if (-not $NoNetworkTrigger) {
-        Write-Host "  Trigger 1 : event $EventId from $EventProvider in $EventLog (+5s delay)"
-        Write-Host "              subscription: $subscription"
-    }
-    if (-not $NoLogonTrigger) {
-        Write-Host "  Trigger 2 : at logon, repeating every $RepeatMinutes minute(s)"
-    }
-    return
-}
 
 $registerArgs = @{
     TaskName    = $TaskName

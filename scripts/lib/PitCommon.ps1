@@ -38,6 +38,37 @@ function Invoke-Native {
     return [pscustomobject]@{ ExitCode = $code; Output = $output }
 }
 
+function Get-EmptyNativeArgument {
+    <#
+        The argument a native command needs in order to receive an empty argument (used
+        for ssh-keygen -N / -P with an empty passphrase). Windows PowerShell 5.1 drops
+        empty strings when it builds a native command line, so '""' is needed there.
+        PowerShell 7.3+ passes empty strings correctly and would instead hand ssh-keygen a
+        literal '""' passphrase - which silently makes the key passphrase-protected and
+        leaves the unattended scheduled task hanging on a passphrase prompt.
+    #>
+    $passing = 'Legacy'
+    if ($PSVersionTable.PSVersion -ge [version]'7.3') {
+        if (Test-Path -Path Variable:\PSNativeCommandArgumentPassing) {
+            $passing = [string]$PSNativeCommandArgumentPassing
+        }
+    }
+    if ($passing -eq 'Standard' -or $passing -eq 'Windows') { return '' }
+    return '""'
+}
+
+function Get-SystemDriveLetter {
+    <#
+        The drive letter Windows booted from without ':' (e.g. 'C'), or '' when it is
+        unknown (non-Windows hosts). Callers compare a candidate letter against it so the
+        system drive is never synced or ejected.
+    #>
+    $root = ''
+    try { $root = [string]$env:SystemDrive } catch { $root = '' }
+    if (-not $root) { return '' }
+    return $root.TrimEnd(':', '\', '/').ToUpperInvariant()
+}
+
 function Limit-LogFileSize {
     <#
         Best effort: keeps a log file from growing forever by replacing it with its last
@@ -114,7 +145,16 @@ function Get-UsbDisks {
         to the USB device node that carries the VID/PID. Falls back to the InterfaceType
         / USBSTOR check when the PnP property lookup is unavailable.
     #>
-    $disks = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)
+    # CimCmdlets does not exist everywhere (non-Windows hosts, or a minimal Windows
+    # install). -ErrorAction does not suppress the CommandNotFound error for a missing
+    # cmdlet, so check for it first - the callers treat "no disks" as "no match".
+    if (-not (Get-Command -Name Get-CimInstance -ErrorAction SilentlyContinue)) { return @() }
+    try {
+        $disks = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)
+    }
+    catch {
+        return @()
+    }
     foreach ($disk in $disks) {
         $pnpId = [string]$disk.PNPDEVICEID
         $ancestors = @(Get-PnpAncestorIds -InstanceId $pnpId)

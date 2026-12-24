@@ -106,14 +106,36 @@ scripts/
   pull-robot-logs.ps1             # Task Scheduler wrapper (finds Python)
   install-pull-robot-logs-task.ps1# registers the PullRobotLogs task
 scripts/tests/
-  test_pull_robot_logs.py         # unit tests for the guards and fetch hand-off
+  test_pull_robot_logs.py         # unit tests for pull_robot_logs.py (guards, fetch, logging, CLI)
+  PitCommon.Tests.ps1             # Pester tests for scripts/lib/PitCommon.ps1
+  UsbLogSync.Tests.ps1            # Pester tests for usb-log-sync.ps1 (sync rules, eject, exit codes)
+  PullRobotLogs.Tests.ps1         # Pester tests for pull-robot-logs.ps1 (argument forwarding, logging)
+  InstallTasks.Tests.ps1          # Pester tests for the two install-*-task.ps1 scripts (-DryRun)
+  InstallAll.Tests.ps1            # Pester tests for the install-all.ps1 helpers
+  TestHelpers.ps1                 # shared Pester test helpers
 ```
 
-Run the unit tests from the repo root (on any OS, Python 3 only):
+Run the unit tests from the repo root.
+
+The Python tests run on any OS with Python 3:
 
 ```powershell
 python -m unittest discover -s scripts/tests
 ```
+
+The PowerShell tests are Pester tests. They need Pester 5 or later and run on any OS with
+PowerShell 7 (or Windows PowerShell 5.1). Nothing Windows-specific is required: the disks, CIM/PnP
+queries, COM eject verb, Task Scheduler cmdlets and native commands are mocked or stubbed, and no
+scheduled task is registered, no USB stick is touched and no robot is contacted.
+
+```powershell
+pwsh -NoProfile -Command "Invoke-Pester -Path scripts/tests"
+# Windows PowerShell instead of pwsh:
+# powershell -NoProfile -Command "Invoke-Pester -Path scripts\tests"
+```
+
+Windows PowerShell 5.1 ships Pester 3.x, which cannot run these files - install Pester 5+ once
+(`Install-Module Pester -Scope CurrentUser`) if that is the shell you use.
 
 ---
 
@@ -152,6 +174,12 @@ scripts/
   install-pull-robot-logs-task.ps1 # registers the PullRobotLogs task
   tests/
     test_pull_robot_logs.py     # unit tests for pull_robot_logs.py
+    PitCommon.Tests.ps1         # Pester tests for lib/PitCommon.ps1
+    UsbLogSync.Tests.ps1        # Pester tests for usb-log-sync.ps1
+    PullRobotLogs.Tests.ps1     # Pester tests for pull-robot-logs.ps1
+    InstallTasks.Tests.ps1      # Pester tests for the install-*-task.ps1 scripts
+    InstallAll.Tests.ps1        # Pester tests for install-all.ps1
+    TestHelpers.ps1             # shared Pester test helpers
 docs/
   RobotLogPull.md               # setup for automatic robot log pull
 ```

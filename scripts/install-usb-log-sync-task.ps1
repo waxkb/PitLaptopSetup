@@ -114,11 +114,6 @@ if ($EventLog -match "['`"<>&]" -or $EventProvider -match "['`"<>&]") {
     throw "-EventLog / -EventProvider must not contain quotes or XML special characters (got '$EventLog' / '$EventProvider')."
 }
 
-$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
-if ($existing -and -not $Force -and -not $DryRun) {
-    throw "A task named '$TaskName' already exists. Re-run with -Force to replace it."
-}
-
 # ---- Build the action arguments ---------------------------------------------
 $quotedScript = '"' + $ScriptPath + '"'
 $argList = @(
@@ -203,6 +198,8 @@ $taskXml = @"
 </Task>
 "@
 
+# The dry run happens before anything touches the Task Scheduler cmdlets, so the preview
+# also works without elevation and outside Windows.
 if ($DryRun) {
     Write-Host "Dry run - task XML that would be registered:"
     Write-Host $taskXml
@@ -211,6 +208,11 @@ if ($DryRun) {
     [void][xml]$taskXml
     Write-Host "XML parses OK."
     return
+}
+
+$existing = Get-ScheduledTask -TaskName $TaskName -ErrorAction SilentlyContinue
+if ($existing -and -not $Force) {
+    throw "A task named '$TaskName' already exists. Re-run with -Force to replace it."
 }
 
 $null = Register-ScheduledTask -TaskName $TaskName -Xml $taskXml -Force:$Force
