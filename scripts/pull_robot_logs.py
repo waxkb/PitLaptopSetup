@@ -21,7 +21,9 @@ What it does:
      directory (/home/lvuser/logs) and on its USB stick (/U), skips files already present
      in the destination with the same size, and scp's the rest into the destination folder
      preserving subfolders. Each file is written to a `.partial` name and renamed into place
-     only after scp succeeds, so the USB log sync never copies a half-written file.
+     only after scp succeeds, so the USB log sync never copies a half-written file. The
+     whole run stays inside a fixed time budget (well under the scheduled task's 10-minute
+     kill limit), so a slow robot or a stalled transfer cannot leave the task half-done.
   5. A timestamped log file (size-capped), because a scheduled run has no console to look at.
 
 Logs land in --dest (default C:\\RobotLogs) - the same folder the USB log-sync stick
@@ -48,6 +50,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from datetime import datetime
 from pathlib import Path
 
@@ -62,6 +65,12 @@ SSH_CONNECT_TIMEOUT_SECONDS = 3
 SSH_COMMAND_TIMEOUT_SECONDS = 20
 FIND_TIMEOUT_SECONDS = 60
 SCP_TIMEOUT_SECONDS = 300
+# Task Scheduler kills the pull task at 10 minutes (see install-pull-robot-logs-task.ps1),
+# so the whole Python run keeps to this budget; each scp is capped to what is left of it.
+RUN_BUDGET_SECONDS = 480
+# Do not start an scp that has less than this much of the budget left - it would only time
+# out. The log is counted as failed and picked up again on the next run.
+MIN_SCP_SECONDS = 5
 # Phoenix writes hoot files into dated subfolders, so search a few levels deep.
 MAX_SEARCH_DEPTH = 3
 LOG_EXTENSIONS = ("wpilog", "hoot")
@@ -242,6 +251,8 @@ def ssh_ready(host, ssh_options=None):
         )
     except subprocess.TimeoutExpired:
         return False, f"ssh timed out after {SSH_COMMAND_TIMEOUT_SECONDS} s"
+    except OSError as exc:
+        return False, f"could not run ssh: {exc}"
     return result.returncode == 0, result.stderr.strip()
 
 
@@ -251,8 +262,8 @@ def ssh_ready(host, ssh_options=None):
 def find_recent_logs(host, remote_dir, lookback_minutes, ssh_options=None):
     """Returns [(remote_path, relative_path, size_bytes)] for recent logs under remote_dir.
 
-    Returns None if the directory could not be searched (e.g. no USB drive) or the find
-    command timed out.
+    Returns None if the directory could not be searched (e.g. no USB drive), the find
+    command timed out, or ssh could not be run at all.
     """
     options = SSH_OPTIONS if ssh_options is None else ssh_options
     name_filter = " -o ".join(f"-name '*.{ext}'" for ext in LOG_EXTENSIONS)
@@ -270,7 +281,7 @@ def find_recent_logs(host, remote_dir, lookback_minutes, ssh_options=None):
             text=True,
             timeout=FIND_TIMEOUT_SECONDS,
         )
-    except subprocess.TimeoutExpired:
+    except (subprocess.TimeoutExpired, OSError):
         return None
     if result.returncode != 0:
         return None
@@ -292,46 +303,77 @@ def is_already_downloaded(dest_root, relative_path, size_bytes):
     return local_path.is_file() and local_path.stat().st_size == size_bytes
 
 
-def download_logs(host, dest_root, logs, ssh_options=None):
+def discard_file(path):
+    """Removes a leftover .partial file, ignoring errors (it may already be gone)."""
+    try:
+        path.unlink()
+    except OSError:
+        pass
+
+
+def download_logs(host, dest_root, logs, ssh_options=None, deadline=None):
     """SCP logs into dest_root one file at a time. Returns the number that failed.
 
     Each file lands as "<name>.partial" in its destination folder and is renamed into place
     only after scp succeeds. The USB log sync copies C:\\RobotLogs, so it can never pick up
     a half-written log; leftover ".partial" files never match LOG_EXTENSIONS and are ignored.
+
+    A single file that fails (scp error, timeout, a locked destination that refuses the
+    rename) is counted and cleaned up without aborting the rest of the run.
+
+    deadline (a time.monotonic() value matching run()'s budget) caps how long a transfer
+    may take: each scp gets the smaller of SCP_TIMEOUT_SECONDS and the time left, and files
+    that no longer fit are counted as failed so the next run retries them.
     """
     options = SSH_OPTIONS if ssh_options is None else ssh_options
     failed_count = 0
     for remote_path, relative_path, _ in logs:
         local_path = Path(dest_root, *relative_path.split("/"))
-        local_path.parent.mkdir(parents=True, exist_ok=True)
         partial_path = local_path.with_name(local_path.name + PARTIAL_SUFFIX)
         # Deliberately unquoted: paths come from find under the fixed ASCII log
         # directories, and OpenSSH >= 9 defaults to the SFTP protocol where a
         # quoted path would be taken literally (quotes become part of the name).
         source = f"{host}:{remote_path}"
+
+        timeout = SCP_TIMEOUT_SECONDS
+        if deadline is not None:
+            timeout = min(SCP_TIMEOUT_SECONDS, deadline - time.monotonic())
+            if timeout < MIN_SCP_SECONDS:
+                failed_count += 1
+                print(
+                    f"download of {relative_path} skipped: the {RUN_BUDGET_SECONDS} s run budget is spent",
+                    file=sys.stderr,
+                )
+                continue
+
         error_detail = None
         try:
+            local_path.parent.mkdir(parents=True, exist_ok=True)
             result = subprocess.run(
                 ["scp", *options, source, str(partial_path)],
                 capture_output=True,
                 text=True,
-                timeout=SCP_TIMEOUT_SECONDS,
+                timeout=timeout,
             )
         except subprocess.TimeoutExpired:
-            error_detail = f"timed out after {SCP_TIMEOUT_SECONDS} s"
+            error_detail = f"timed out after {timeout:.0f} s"
+        except OSError as exc:
+            error_detail = f"could not run scp: {exc}"
         else:
             if result.returncode != 0:
                 error_detail = result.stderr.strip() or f"exit code {result.returncode}"
+            else:
+                try:
+                    os.replace(partial_path, local_path)
+                except OSError as exc:
+                    # Locked destination (antivirus, Explorer preview, the USB sync reading
+                    # it): treat it like any other failed download, not a fatal error.
+                    error_detail = f"could not move the downloaded file into place: {exc}"
 
         if error_detail is not None:
             failed_count += 1
-            try:
-                partial_path.unlink()
-            except OSError:
-                pass
-            print(f"scp of {relative_path} failed: {error_detail}", file=sys.stderr)
-            continue
-        os.replace(partial_path, local_path)
+            discard_file(partial_path)
+            print(f"download of {relative_path} failed: {error_detail}", file=sys.stderr)
     return failed_count
 
 
@@ -365,6 +407,9 @@ def positive_hours(text):
 
 
 def run(args, log):
+    # One budget for everything the run does, so a slow robot or a stalled transfer cannot
+    # push the process into Task Scheduler's 10-minute kill.
+    deadline = time.monotonic() + RUN_BUDGET_SECONDS
     host, address = parse_host(args.host)
     dest_root = Path(args.dest)
     ssh_options = build_ssh_options(args.identity_file)
@@ -410,7 +455,7 @@ def run(args, log):
     if args.dry_run or not to_download:
         return EXIT_OK
 
-    failed_count = download_logs(host, dest_root, to_download, ssh_options)
+    failed_count = download_logs(host, dest_root, to_download, ssh_options, deadline)
     if failed_count:
         log(f"{failed_count} log(s) failed to download.", "ERROR")
         return EXIT_FAILURE

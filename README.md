@@ -193,9 +193,14 @@ The script identifies the stick by its **USB vendor/product ID** (`VID_xxxx&PID_
 Plug the stick in, then in PowerShell:
 
 ```powershell
-Get-CimInstance Win32_DiskDrive -Filter "InterfaceType = 'USB'" |
-    Select-Object Index, Model, PNPDeviceID, SerialNumber
+Get-CimInstance Win32_DiskDrive |
+    Select-Object Index, Model, InterfaceType, PNPDeviceID, SerialNumber
 ```
+
+Most USB sticks report `InterfaceType` `USB` and a `USBSTOR\...` `PNPDeviceID`. USB 3.x
+sticks that enumerate through the UASP stack report `InterfaceType` `SCSI` with a `SCSI\...`
+ID instead — the worker walks the PnP parent chain to the USB device node, so both kinds
+are matched; just find the right row here.
 
 Example output:
 

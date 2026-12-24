@@ -621,14 +621,16 @@ function Get-MatchingUsbDisks {
 function Get-StickIdentity {
     param([pscustomobject]$Disk)
     $vidPid = ''
-    foreach ($target in @($Disk.ParentDeviceId, $Disk.PnpDeviceId)) {
+    # UsbDeviceId is the USB node (VID_xxxx&PID_yyyy) - the only place it appears for a
+    # UASP drive, whose disk PNPDeviceID is a SCSI\ one.
+    foreach ($target in @($Disk.UsbDeviceId, $Disk.ParentDeviceId, $Disk.PnpDeviceId)) {
         if ($target -and $target -match '(VID_[0-9A-Fa-f]{4}&PID_[0-9A-Fa-f]{4})') {
             $vidPid = $Matches[1]
             break
         }
     }
     if (-not $vidPid) {
-        foreach ($target in @($Disk.ParentDeviceId, $Disk.PnpDeviceId)) {
+        foreach ($target in @($Disk.UsbDeviceId, $Disk.ParentDeviceId, $Disk.PnpDeviceId)) {
             if ($target -and $target -match '(VEN_[^&\\]+&PROD_[^&\\]+)') {
                 $vidPid = $Matches[1]
                 break

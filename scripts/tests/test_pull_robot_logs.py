@@ -4,8 +4,10 @@ No real network or SSH is used: the reachability probe is tested against a close
 port, and the SSH/scp helpers are mocked.
 """
 
+import argparse
 import contextlib
 import io
+import os
 import socket
 import sys
 import tempfile
@@ -180,7 +182,7 @@ class PullRobotLogsTests(unittest.TestCase):
                 return robo_logs
             return None
 
-        def fake_download(host, dest_root, logs, ssh_options=None):
+        def fake_download(host, dest_root, logs, ssh_options=None, deadline=None):
             downloaded.extend(logs)
             return 0
 
@@ -238,6 +240,119 @@ class PullRobotLogsTests(unittest.TestCase):
 
         self.assertEqual(exit_code, pull.EXIT_FAILURE)
         self.assertIn("1 log(s) failed to download.", log_text)
+
+    # ── failure handling in the SSH/scp helpers ──────────────────────────────
+
+    def test_ssh_ready_reports_missing_ssh_binary(self):
+        error = FileNotFoundError(2, "No such file or directory", "ssh")
+        with mock.patch.object(pull.subprocess, "run", side_effect=error):
+            ready, error_text = pull.ssh_ready("lvuser@10.3.60.2")
+
+        self.assertFalse(ready)
+        self.assertIn("could not run ssh", error_text)
+
+    def test_find_recent_logs_returns_none_when_ssh_missing(self):
+        error = FileNotFoundError(2, "No such file or directory", "ssh")
+        with mock.patch.object(pull.subprocess, "run", side_effect=error):
+            logs = pull.find_recent_logs("lvuser@10.3.60.2", pull.ROBORIO_LOG_DIR, 60)
+
+        self.assertIsNone(logs)
+
+    def test_positive_hours_rejects_non_positive_and_non_finite(self):
+        for bad in ("0", "-1", "nan", "inf"):
+            with self.assertRaises(argparse.ArgumentTypeError):
+                pull.positive_hours(bad)
+
+        self.assertEqual(pull.positive_hours("1.5"), 1.5)
+
+    def test_download_logs_renames_partial_into_place(self):
+        logs = [("/home/lvuser/logs/sub/a.wpilog", "sub/a.wpilog", 4)]
+        seen_destinations = []
+
+        def fake_run(command, **kwargs):
+            destination = Path(command[-1])
+            seen_destinations.append(destination)
+            destination.write_bytes(b"1234")
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(pull.subprocess, "run", side_effect=fake_run):
+            failed = pull.download_logs("lvuser@10.3.60.2", self.dest, logs)
+
+        self.assertEqual(failed, 0)
+        self.assertEqual((self.dest / "sub" / "a.wpilog").read_bytes(), b"1234")
+        self.assertTrue(str(seen_destinations[0]).endswith(pull.PARTIAL_SUFFIX))
+        self.assertFalse(list((self.dest / "sub").glob("*.partial")))
+
+    def test_download_logs_cleans_up_partial_on_failure(self):
+        logs = [("/home/lvuser/logs/a.wpilog", "a.wpilog", 4)]
+
+        def fake_run(command, **kwargs):
+            Path(command[-1]).write_bytes(b"12")
+            return mock.Mock(returncode=1, stderr="Permission denied")
+
+        with mock.patch.object(pull.subprocess, "run", side_effect=fake_run), mock.patch.object(
+            sys, "stderr", io.StringIO()
+        ):
+            failed = pull.download_logs("lvuser@10.3.60.2", self.dest, logs)
+
+        self.assertEqual(failed, 1)
+        self.assertFalse((self.dest / "a.wpilog").exists())
+        self.assertFalse((self.dest / "a.wpilog.partial").exists())
+
+    def test_download_logs_counts_locked_destination_without_raising(self):
+        logs = [
+            ("/home/lvuser/logs/a.wpilog", "a.wpilog", 4),
+            ("/home/lvuser/logs/b.wpilog", "b.wpilog", 4),
+        ]
+        real_replace = os.replace
+
+        def fake_run(command, **kwargs):
+            Path(command[-1]).write_bytes(b"1234")
+            return mock.Mock(returncode=0, stderr="")
+
+        def fake_replace(source, destination):
+            if Path(destination).name == "a.wpilog":
+                raise PermissionError(13, "file in use")
+            return real_replace(source, destination)
+
+        with mock.patch.object(pull.subprocess, "run", side_effect=fake_run), mock.patch.object(
+            pull.os, "replace", side_effect=fake_replace
+        ), mock.patch.object(sys, "stderr", io.StringIO()):
+            failed = pull.download_logs("lvuser@10.3.60.2", self.dest, logs)
+
+        # The locked file is counted as failed; the next file still lands.
+        self.assertEqual(failed, 1)
+        self.assertFalse((self.dest / "a.wpilog").exists())
+        self.assertFalse((self.dest / "a.wpilog.partial").exists())
+        self.assertEqual((self.dest / "b.wpilog").read_bytes(), b"1234")
+
+    def test_download_logs_skips_when_run_budget_is_spent(self):
+        logs = [("/home/lvuser/logs/a.wpilog", "a.wpilog", 4)]
+        with mock.patch.object(pull.subprocess, "run") as run, mock.patch.object(sys, "stderr", io.StringIO()):
+            failed = pull.download_logs(
+                "lvuser@10.3.60.2", self.dest, logs, deadline=pull.time.monotonic() - 1
+            )
+
+        self.assertEqual(failed, 1)
+        run.assert_not_called()
+
+    def test_download_logs_caps_scp_timeout_to_remaining_budget(self):
+        logs = [("/home/lvuser/logs/a.wpilog", "a.wpilog", 4)]
+        seen_timeouts = []
+
+        def fake_run(command, **kwargs):
+            seen_timeouts.append(kwargs["timeout"])
+            Path(command[-1]).write_bytes(b"1234")
+            return mock.Mock(returncode=0, stderr="")
+
+        with mock.patch.object(pull.subprocess, "run", side_effect=fake_run):
+            failed = pull.download_logs(
+                "lvuser@10.3.60.2", self.dest, logs, deadline=pull.time.monotonic() + 30
+            )
+
+        self.assertEqual(failed, 0)
+        self.assertLessEqual(seen_timeouts[0], 30)
+        self.assertGreater(seen_timeouts[0], pull.MIN_SCP_SECONDS)
 
     def test_host_is_passed_to_ssh_helpers(self):
         seen_hosts = []

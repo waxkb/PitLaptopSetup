@@ -7,7 +7,10 @@ rem (use double quotes, e.g. -VendorProductId "VID_0781&PID_5583").
 
 set "PS1=%~dp0scripts\install-all.ps1"
 set "PIT_SELF=%~f0"
-set "PIT_ARGS=%*"
+rem Keep this assignment unquoted: the set "PIT_ARGS=%*" form adds outer quotes that
+rem break the quote parity of a forwarded -VendorProductId "VID_0781&PID_5583", and cmd
+rem then splits the line at the ampersand. The user's own quotes are enough.
+set PIT_ARGS=%*
 
 if not exist "%PS1%" (
     echo install-all.ps1 not found at "%PS1%".

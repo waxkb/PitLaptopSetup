@@ -49,8 +49,11 @@ the robot's radio:
    nothing until a new log appears.
 
 Every `ssh`/`scp` call has a timeout (ssh check 20 s, directory search 60 s, scp 300 s per
-file), so a wedged robot or a stalled transfer fails the run instead of holding the task
-until Task Scheduler's 10-minute limit kills it.
+file), and the whole run keeps to an 8-minute budget under Task Scheduler's 10-minute limit:
+each scp is capped to whatever time is left of the budget, and a log that no longer fits is
+reported as failed (exit `1`) and picked up again on the next run, like any other failed
+download. A wedged robot or a stalled transfer therefore fails the run cleanly instead of
+being killed mid-transfer.
 
 Note: pull is read-only on the robot; it only lists and scp's files. It does not install
 anything on the roboRIO and does not touch the robot's USB stick.

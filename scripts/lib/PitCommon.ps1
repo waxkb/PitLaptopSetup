@@ -69,6 +69,7 @@ function Normalize-SerialValue {
 
 function Get-DiskParentId {
     param([string]$InstanceId)
+    if (-not $InstanceId) { return '' }
     if (-not (Get-Command -Name Get-PnpDeviceProperty -ErrorAction SilentlyContinue)) { return '' }
     try {
         $parent = Get-PnpDeviceProperty -InstanceId $InstanceId -KeyName 'DEVPKEY_Device_Parent' -ErrorAction Stop
@@ -80,23 +81,67 @@ function Get-DiskParentId {
     return ''
 }
 
+function Get-PnpAncestorIds {
+    <#
+        Returns the device instance IDs above $InstanceId, closest first. The walk stops
+        after $MaxDepth steps, when the parent property is unavailable, or as soon as it
+        reaches the USB bus node ("USB\VID_xxxx&PID_yyyy\...") or a bus root (PCI\,
+        ACPI\, ...) - nothing above the USB node can match a USB device. A plain USB
+        mass-storage disk hangs straight off the USB node; a UASP drive has a SCSI
+        adapter node in between.
+    #>
+    param([string]$InstanceId, [int]$MaxDepth = 4)
+
+    $chain = @()
+    if (-not $InstanceId) { return $chain }
+    $current = $InstanceId
+    for ($depth = 0; $depth -lt $MaxDepth; $depth++) {
+        $parent = Get-DiskParentId -InstanceId $current
+        if (-not $parent -or $parent -ieq $current) { break }
+        $chain += $parent
+        if ($parent -match '^USB\\') { break }
+        if ($parent -match '^(PCI|ACPI|ROOT|PCIIDE|IDE)\\') { break }
+        $current = $parent
+    }
+    return $chain
+}
+
 function Get-UsbDisks {
-    Get-CimInstance -ClassName Win32_DiskDrive -Filter "InterfaceType = 'USB'" |
-        ForEach-Object {
-            [pscustomobject]@{
-                DiskIndex      = [int]$_.Index
-                Model          = [string]$_.Model
-                PnpDeviceId    = [string]$_.PNPDEVICEID
-                ParentDeviceId = Get-DiskParentId -InstanceId ([string]$_.PNPDEVICEID)
-                SerialNumber   = ([string]$_.SerialNumber).Trim()
-                SizeBytes      = [int64]$_.Size
-            }
+    <#
+        Every disk attached over USB. Win32_DiskDrive.InterfaceType alone is not enough:
+        USB 3.x drives that enumerate through the UASP stack (uaspstor.sys) report
+        InterfaceType = 'SCSI' with a SCSI\ PnP ID, and only the parent chain leads back
+        to the USB device node that carries the VID/PID. Falls back to the InterfaceType
+        / USBSTOR check when the PnP property lookup is unavailable.
+    #>
+    $disks = @(Get-CimInstance -ClassName Win32_DiskDrive -ErrorAction SilentlyContinue)
+    foreach ($disk in $disks) {
+        $pnpId = [string]$disk.PNPDEVICEID
+        $ancestors = @(Get-PnpAncestorIds -InstanceId $pnpId)
+        $usbDeviceId = ''
+        foreach ($ancestor in $ancestors) {
+            if ($ancestor -match '^USB\\') { $usbDeviceId = [string]$ancestor; break }
         }
+        if (-not $usbDeviceId -and $disk.InterfaceType -ne 'USB' -and $pnpId -notmatch '^USBSTOR\\') { continue }
+        $parentId = ''
+        if ($ancestors.Count -gt 0) { $parentId = [string]$ancestors[0] }
+        [pscustomobject]@{
+            DiskIndex      = [int]$disk.Index
+            Model          = [string]$disk.Model
+            PnpDeviceId    = $pnpId
+            ParentDeviceId = $parentId
+            UsbDeviceId    = $usbDeviceId
+            SerialNumber   = ([string]$disk.SerialNumber).Trim()
+            SizeBytes      = [int64]$disk.Size
+        }
+    }
 }
 
 function Test-UsbDiskMatches {
     param([pscustomobject]$Disk, [string]$VidPid, [string]$Serial)
-    $targets = @($Disk.PnpDeviceId, $Disk.ParentDeviceId) | Where-Object { $_ }
+    # UsbDeviceId is where a UASP drive's VID/PID lives; PnpDeviceId carries the
+    # VEN_xxx&PROD_xxx form and (usually) the serial. Check all of them.
+    $targets = @($Disk.PnpDeviceId, $Disk.ParentDeviceId, $Disk.UsbDeviceId) | Where-Object { $_ }
     $matched = $false
     foreach ($target in $targets) {
         if ($target -match [regex]::Escape($VidPid)) { $matched = $true; break }
@@ -106,8 +151,12 @@ function Test-UsbDiskMatches {
         $want = Normalize-SerialValue $Serial
         $have = Normalize-SerialValue $Disk.SerialNumber
         if ($have -ne $want) {
-            $pnpNormalized = ($Disk.PnpDeviceId -replace '\s', '').ToUpperInvariant()
-            if ($pnpNormalized -notmatch ('\\' + [regex]::Escape($want) + '($|\\|&)')) { return $false }
+            $serialPattern = '\\' + [regex]::Escape($want) + '($|\\|&)'
+            $serialFound = $false
+            foreach ($target in $targets) {
+                if (($target -replace '\s', '').ToUpperInvariant() -match $serialPattern) { $serialFound = $true; break }
+            }
+            if (-not $serialFound) { return $false }
         }
     }
     return $true
